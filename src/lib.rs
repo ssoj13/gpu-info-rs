@@ -30,7 +30,15 @@
 //! # }
 //! ```
 
-#[cfg(all(feature = "wgpu", windows))]
+#[cfg(all(
+    feature = "wgpu",
+    any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd"
+    )
+))]
 pub mod external;
 /// Canonical GPU media-image handle ([`GpuImage`]) shared by every cluster GPU consumer.
 /// Lives here because this crate anchors wgpu and owns [`shared_device`] (cycle-free).
@@ -345,6 +353,10 @@ pub struct SharedGpu {
     pub vulkan: Option<shared_vk::VulkanShared>,
 }
 
+/// Minimum `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` heap size (256 MiB) required to treat
+/// a GPU as exposing a usable PCIe Resizable BAR / direct host-visible VRAM aperture.
+pub const REBAR_MIN_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Returns `true` when `device` has active zero-copy external-memory and timeline-semaphore
 /// interop support compatible with CUDA/OptiX (`nv-wgpu`):
 /// - On Vulkan (Windows/Linux/Android/FreeBSD): all platform external-memory (`_win32` / `_fd`),
@@ -387,6 +399,102 @@ pub fn device_vulkan_interop_queue(device: &wgpu::Device) -> Option<(u32, u32)> 
     }
 }
 
+/// Queries `MTLDevice::hasUnifiedMemory` on macOS Metal devices (`None` for non-Metal devices).
+#[cfg(all(feature = "wgpu", target_os = "macos"))]
+fn metal_device_is_unified_memory(device: &wgpu::Device) -> Option<bool> {
+    use objc2_metal::MTLDevice;
+    // SAFETY: Read-only HAL inspection of the Metal device wgpu already owns.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+    Some(hal.raw_device().hasUnifiedMemory())
+}
+
+/// Largest `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` VRAM heap size (in bytes) on `adapter`
+/// when it is at least [`REBAR_MIN_BYTES`] (256 MiB, indicating PCIe Resizable BAR / Smart Access
+/// Memory or unified host-visible VRAM), or `0` when below threshold or unavailable on this backend.
+#[must_use]
+#[cfg(feature = "wgpu")]
+pub fn adapter_rebar_vram_bytes(adapter: &wgpu::Adapter) -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shared_vk::vulkan_adapter_rebar_vram_bytes(adapter)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = adapter;
+        0
+    }
+}
+
+/// Largest `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` VRAM heap size (in bytes) on `device`
+/// when it is at least [`REBAR_MIN_BYTES`] (256 MiB), or `0` when below threshold or unavailable.
+#[must_use]
+#[cfg(feature = "wgpu")]
+pub fn device_rebar_vram_bytes(device: &wgpu::Device) -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shared_vk::vulkan_device_rebar_vram_bytes(device)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = device;
+        0
+    }
+}
+
+/// Whether `adapter` uses unified CPU/GPU memory:
+/// - On Vulkan: `INTEGRATED_GPU` with a `DEVICE_LOCAL | HOST_VISIBLE` heap (e.g. Jetson Orin,
+///   AMD APU, Intel iGPU) — never discrete GPUs with ReBAR.
+/// - On other backends where no `wgpu::Device` is provided: falls back to
+///   `adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu`. On macOS Metal prefer
+///   [`SharedGpu::is_unified_memory`], [`ComputeGpu::is_unified_memory`], or
+///   [`device_is_unified_memory`] so `MTLDevice::hasUnifiedMemory` is queried directly.
+#[must_use]
+#[cfg(feature = "wgpu")]
+pub fn adapter_is_unified_memory(adapter: &wgpu::Adapter) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(unified) = shared_vk::vulkan_adapter_is_unified_memory(adapter) {
+        return unified;
+    }
+    adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
+}
+
+/// Whether `device` uses unified CPU/GPU memory:
+/// - On Vulkan: `INTEGRATED_GPU` with a `DEVICE_LOCAL | HOST_VISIBLE` heap (e.g. Jetson Orin).
+/// - On macOS Metal: `MTLDevice::hasUnifiedMemory` (Apple Silicon M1-M4 returns `true`, Intel
+///   Mac discrete GPUs return `false`).
+/// - On other backends without adapter metadata: `false` (prefer [`SharedGpu::is_unified_memory`]
+///   or [`adapter_is_unified_memory`]).
+#[must_use]
+#[cfg(feature = "wgpu")]
+pub fn device_is_unified_memory(device: &wgpu::Device) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(unified) = shared_vk::vulkan_device_is_unified_memory(device) {
+        return unified;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(unified) = metal_device_is_unified_memory(device) {
+        return unified;
+    }
+    let _ = device;
+    false
+}
+
+/// Authoritative unified-memory check combining both `adapter` and `device`:
+/// Vulkan heap topology -> macOS `MTLDevice::hasUnifiedMemory` -> `DeviceType::IntegratedGpu`.
+#[cfg(feature = "wgpu")]
+fn context_is_unified_memory(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(unified) = shared_vk::vulkan_adapter_is_unified_memory(adapter) {
+        return unified;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(unified) = metal_device_is_unified_memory(device) {
+        return unified;
+    }
+    let _ = device;
+    adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
+}
+
 #[cfg(feature = "wgpu")]
 impl SharedGpu {
     /// Whether zero-copy GPU<->CUDA external memory and timeline-semaphore interop is active on
@@ -400,6 +508,21 @@ impl SharedGpu {
     #[must_use]
     pub fn vulkan_interop_queue(&self) -> Option<(u32, u32)> {
         device_vulkan_interop_queue(&self.device)
+    }
+
+    /// Largest `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` VRAM heap size (in bytes) when at
+    /// least [`REBAR_MIN_BYTES`] (256 MiB, indicating Resizable BAR / Smart Access Memory), or `0`
+    /// otherwise.
+    #[must_use]
+    pub fn rebar_vram_bytes(&self) -> u64 {
+        adapter_rebar_vram_bytes(&self.adapter)
+    }
+
+    /// Whether this GPU uses unified CPU/GPU memory (e.g. Jetson Orin Vulkan `INTEGRATED_GPU`
+    /// with `DEVICE_LOCAL | HOST_VISIBLE` heap, or Apple Silicon Metal `hasUnifiedMemory`).
+    #[must_use]
+    pub fn is_unified_memory(&self) -> bool {
+        context_is_unified_memory(&self.adapter, &self.device)
     }
 }
 
@@ -416,6 +539,20 @@ impl WorkContext {
     #[must_use]
     pub fn vulkan_interop_queue(&self) -> Option<(u32, u32)> {
         device_vulkan_interop_queue(self.device())
+    }
+
+    /// Largest `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` VRAM heap size (in bytes) when at
+    /// least [`REBAR_MIN_BYTES`] (256 MiB), or `0` otherwise.
+    #[must_use]
+    pub fn rebar_vram_bytes(&self) -> u64 {
+        device_rebar_vram_bytes(self.device())
+    }
+
+    /// Whether this device uses unified CPU/GPU memory (Vulkan unified heap or Metal
+    /// `hasUnifiedMemory`).
+    #[must_use]
+    pub fn is_unified_memory(&self) -> bool {
+        device_is_unified_memory(self.device())
     }
 }
 
@@ -827,6 +964,24 @@ pub struct ComputeGpu {
         target_os = "freebsd"
     ))]
     pub raw: Option<VulkanHandles>,
+}
+
+#[cfg(feature = "wgpu")]
+impl ComputeGpu {
+    /// Largest `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` VRAM heap size (in bytes) when at
+    /// least [`REBAR_MIN_BYTES`] (256 MiB, indicating Resizable BAR / Smart Access Memory), or `0`
+    /// otherwise.
+    #[must_use]
+    pub fn rebar_vram_bytes(&self) -> u64 {
+        adapter_rebar_vram_bytes(&self.adapter)
+    }
+
+    /// Whether this GPU uses unified CPU/GPU memory (e.g. Jetson Orin Vulkan `INTEGRATED_GPU`
+    /// with `DEVICE_LOCAL | HOST_VISIBLE` heap, or Apple Silicon Metal `hasUnifiedMemory`).
+    #[must_use]
+    pub fn is_unified_memory(&self) -> bool {
+        context_is_unified_memory(&self.adapter, &self.device)
+    }
 }
 
 /// Major wgpu version this crate targets. Pinned to the `wgpu = "30"` dependency in

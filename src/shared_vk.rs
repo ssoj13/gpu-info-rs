@@ -400,6 +400,129 @@ pub(crate) fn vulkan_device_has_external_interop(device: &wgpu::Device) -> bool 
     }
 }
 
+/// Pure classifier for PCIe Resizable BAR / Smart Access Memory VRAM aperture size from Vulkan
+/// memory properties.
+///
+/// Inspects every `DEVICE_LOCAL` heap referenced by a memory type that carries
+/// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` and returns the largest such heap size when it
+/// meets [`crate::REBAR_MIN_BYTES`] (256 MiB), or `0` otherwise.
+#[must_use]
+pub(crate) fn classify_rebar_vram_bytes(props: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+    let required = vk::MemoryPropertyFlags::DEVICE_LOCAL
+        | vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let type_count = (props.memory_type_count as usize).min(props.memory_types.len());
+    let heap_count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+    let mut max_heap = 0u64;
+    for ty in &props.memory_types[..type_count] {
+        if ty.property_flags.contains(required) {
+            let heap_idx = ty.heap_index as usize;
+            if heap_idx < heap_count {
+                let heap = props.memory_heaps[heap_idx];
+                if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                    max_heap = max_heap.max(heap.size);
+                }
+            }
+        }
+    }
+    if max_heap >= crate::REBAR_MIN_BYTES {
+        max_heap
+    } else {
+        0
+    }
+}
+
+/// Pure classifier for unified-memory GPUs (e.g. Jetson Orin, AMD APU, Intel iGPU, mobile SoCs)
+/// from Vulkan physical-device type and memory properties.
+///
+/// Requires `INTEGRATED_GPU` AND at least one `DEVICE_LOCAL | HOST_VISIBLE` memory type backed by
+/// a `DEVICE_LOCAL` heap so discrete GPUs with ReBAR enabled (`DISCRETE_GPU`) and software
+/// rasterizers (`CPU`) are never misclassified as unified memory.
+#[must_use]
+pub(crate) fn classify_vulkan_unified_memory(
+    device_type: vk::PhysicalDeviceType,
+    props: &vk::PhysicalDeviceMemoryProperties,
+) -> bool {
+    if device_type != vk::PhysicalDeviceType::INTEGRATED_GPU {
+        return false;
+    }
+    let required = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+    let type_count = (props.memory_type_count as usize).min(props.memory_types.len());
+    let heap_count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+    props.memory_types[..type_count].iter().any(|ty| {
+        ty.property_flags.contains(required)
+            && (ty.heap_index as usize) < heap_count
+            && props.memory_heaps[ty.heap_index as usize]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+    })
+}
+
+/// Queries `classify_rebar_vram_bytes` against a live `(instance, physical_device)` pair.
+#[must_use]
+fn raw_rebar_vram_bytes(instance: &ash::Instance, physical: vk::PhysicalDevice) -> u64 {
+    // SAFETY: `physical` belongs to `instance` and outlives this read-only query.
+    let mem = unsafe { instance.get_physical_device_memory_properties(physical) };
+    classify_rebar_vram_bytes(&mem)
+}
+
+/// Queries `classify_vulkan_unified_memory` against a live `(instance, physical_device)` pair.
+#[must_use]
+fn raw_unified_memory(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    // SAFETY: `physical` belongs to `instance` and outlives these read-only queries.
+    let (props, mem) = unsafe {
+        (
+            instance.get_physical_device_properties(physical),
+            instance.get_physical_device_memory_properties(physical),
+        )
+    };
+    classify_vulkan_unified_memory(props.device_type, &mem)
+}
+
+/// PCIe ReBAR / host-visible `DEVICE_LOCAL` VRAM aperture size (>= 256 MiB) of a Vulkan
+/// `wgpu::Adapter`, or `0` if not Vulkan or below threshold.
+#[must_use]
+pub(crate) fn vulkan_adapter_rebar_vram_bytes(adapter: &wgpu::Adapter) -> u64 {
+    // SAFETY: Read-only HAL inspection of the Vulkan adapter wgpu already owns.
+    let Some(hal) = (unsafe { adapter.as_hal::<Vulkan>() }) else {
+        return 0;
+    };
+    raw_rebar_vram_bytes(hal.shared_instance().raw_instance(), hal.raw_physical_device())
+}
+
+/// PCIe ReBAR / host-visible `DEVICE_LOCAL` VRAM aperture size (>= 256 MiB) of a Vulkan
+/// `wgpu::Device`, or `0` if not Vulkan or below threshold.
+#[must_use]
+pub(crate) fn vulkan_device_rebar_vram_bytes(device: &wgpu::Device) -> u64 {
+    // SAFETY: Read-only HAL inspection of the Vulkan device wgpu already owns.
+    let Some(hal) = (unsafe { device.as_hal::<Vulkan>() }) else {
+        return 0;
+    };
+    raw_rebar_vram_bytes(hal.shared_instance().raw_instance(), hal.raw_physical_device())
+}
+
+/// Whether a Vulkan `wgpu::Adapter` uses unified memory (`None` when `adapter` is not Vulkan).
+#[must_use]
+pub(crate) fn vulkan_adapter_is_unified_memory(adapter: &wgpu::Adapter) -> Option<bool> {
+    // SAFETY: Read-only HAL inspection of the Vulkan adapter wgpu already owns.
+    let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
+    Some(raw_unified_memory(
+        hal.shared_instance().raw_instance(),
+        hal.raw_physical_device(),
+    ))
+}
+
+/// Whether a Vulkan `wgpu::Device` uses unified memory (`None` when `device` is not Vulkan).
+#[must_use]
+pub(crate) fn vulkan_device_is_unified_memory(device: &wgpu::Device) -> Option<bool> {
+    // SAFETY: Read-only HAL inspection of the Vulkan device wgpu already owns.
+    let hal = unsafe { device.as_hal::<Vulkan>() }?;
+    Some(raw_unified_memory(
+        hal.shared_instance().raw_instance(),
+        hal.raw_physical_device(),
+    ))
+}
+
 /// Can `synchronization2` be enabled on this adapter at all?
 ///
 /// True when the device is 1.3 (where it is a core feature) or exposes `VK_KHR_synchronization2`.
@@ -858,11 +981,37 @@ impl VulkanShared {
         Some(unsafe { self.device.get_device_queue(family, index) })
     }
 
+    /// The dedicated interop queue in [`Self::main_queue`]'s family for external-memory ownership
+    /// barriers and external timeline-semaphore signaling, or `None` when none was reserved.
+    ///
+    /// Never wgpu's own queue (`main_queue`).
+    #[must_use]
+    pub fn interop_queue(&self) -> Option<vk::Queue> {
+        let (family, index) = self.interop_queue?;
+        // SAFETY: the pair was passed to `vkCreateDevice`, so the queue exists.
+        Some(unsafe { self.device.get_device_queue(family, index) })
+    }
+
     /// Whether zero-copy external memory and timeline-semaphore interop (`nv-wgpu` Vulkan<->CUDA
     /// contract) is enabled on this logical Vulkan device.
     #[must_use]
     pub fn has_external_interop(&self) -> bool {
         self.external_interop
+    }
+
+    /// Largest `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` heap size on this GPU when it is at
+    /// least [`crate::REBAR_MIN_BYTES`] (256 MiB, indicating Resizable BAR / Smart Access Memory
+    /// or unified host-visible VRAM), or `0` otherwise.
+    #[must_use]
+    pub fn rebar_vram_bytes(&self) -> u64 {
+        raw_rebar_vram_bytes(&self.instance, self.physical_device)
+    }
+
+    /// Whether this physical GPU uses unified memory (`INTEGRATED_GPU` with a `DEVICE_LOCAL |
+    /// HOST_VISIBLE` heap, e.g. Jetson Orin / AMD APU / Intel iGPU).
+    #[must_use]
+    pub fn is_unified_memory(&self) -> bool {
+        raw_unified_memory(&self.instance, self.physical_device)
     }
 }
 
@@ -1301,6 +1450,145 @@ mod tests {
         assert!(
             got.iter().zip(&src).all(|(g, s)| *g == s * 2.0),
             "the adopted device computed the wrong values"
+        );
+    }
+
+    fn make_mem_props(
+        heaps: &[(u64, vk::MemoryHeapFlags)],
+        types: &[(u32, vk::MemoryPropertyFlags)],
+    ) -> vk::PhysicalDeviceMemoryProperties {
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: heaps.len() as u32,
+            memory_type_count: types.len() as u32,
+            ..Default::default()
+        };
+        for (i, &(size, flags)) in heaps.iter().enumerate() {
+            props.memory_heaps[i] = vk::MemoryHeap { size, flags };
+        }
+        for (i, &(heap_index, property_flags)) in types.iter().enumerate() {
+            props.memory_types[i] = vk::MemoryType {
+                property_flags,
+                heap_index,
+            };
+        }
+        props
+    }
+
+    /// Pure classification matrix for PCIe ReBAR aperture detection (`>= 256 MiB` `DEVICE_LOCAL |
+    /// HOST_VISIBLE | HOST_COHERENT` heap) and unified-memory detection (`INTEGRATED_GPU` with
+    /// `DEVICE_LOCAL | HOST_VISIBLE` heap).
+    #[test]
+    fn memory_topology_classification_matrix() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        let hc = vk::MemoryPropertyFlags::HOST_COHERENT;
+        let hcached = vk::MemoryPropertyFlags::HOST_CACHED;
+        let heap_dl = vk::MemoryHeapFlags::DEVICE_LOCAL;
+
+        // 1. Discrete GPU WITHOUT ReBAR (e.g. RTX 3080 Ti with 214 MiB BAR aperture < 256 MiB).
+        let no_rebar = make_mem_props(
+            &[
+                (12 * GIB, heap_dl),
+                (64 * GIB, vk::MemoryHeapFlags::empty()),
+                (214 * MIB, heap_dl),
+            ],
+            &[(0, dl), (1, hv | hc), (2, dl | hv | hc)],
+        );
+        assert_eq!(classify_rebar_vram_bytes(&no_rebar), 0);
+        assert!(!classify_vulkan_unified_memory(
+            vk::PhysicalDeviceType::DISCRETE_GPU,
+            &no_rebar
+        ));
+
+        // 2. Discrete GPU WITH ReBAR exactly at the 256 MiB threshold.
+        let min_rebar = make_mem_props(
+            &[(256 * MIB, heap_dl), (32 * GIB, vk::MemoryHeapFlags::empty())],
+            &[(0, dl | hv | hc), (1, hv | hc)],
+        );
+        assert_eq!(classify_rebar_vram_bytes(&min_rebar), crate::REBAR_MIN_BYTES);
+        assert!(!classify_vulkan_unified_memory(
+            vk::PhysicalDeviceType::DISCRETE_GPU,
+            &min_rebar
+        ));
+
+        // 3. Discrete GPU WITH full 12 GiB ReBAR and multiple memory types referencing the same
+        //    heap -> must report 12 GiB (never double-counted) and MUST NOT report unified memory.
+        let full_rebar = make_mem_props(
+            &[
+                (12 * GIB, heap_dl),
+                (64 * GIB, vk::MemoryHeapFlags::empty()),
+            ],
+            &[(0, dl), (0, dl | hv | hc), (0, dl | hv | hc | hcached), (1, hv | hc)],
+        );
+        assert_eq!(classify_rebar_vram_bytes(&full_rebar), 12 * GIB);
+        assert!(!classify_vulkan_unified_memory(
+            vk::PhysicalDeviceType::DISCRETE_GPU,
+            &full_rebar
+        ));
+
+        // 4. Non-coherent DEVICE_LOCAL | HOST_VISIBLE does NOT satisfy ReBAR coherent contract,
+        //    while non-DEVICE_LOCAL host RAM heap is never reported as ReBAR VRAM.
+        let non_coherent = make_mem_props(
+            &[(8 * GIB, heap_dl), (64 * GIB, vk::MemoryHeapFlags::empty())],
+            &[(0, dl | hv), (1, dl | hv | hc)],
+        );
+        assert_eq!(classify_rebar_vram_bytes(&non_coherent), 0);
+
+        // 5. Jetson AGX Orin unified LPDDR5 (`INTEGRATED_GPU` + `DEVICE_LOCAL | HOST_VISIBLE |
+        //    HOST_COHERENT | HOST_CACHED`).
+        let orin = make_mem_props(
+            &[(64 * GIB, heap_dl)],
+            &[(0, dl | hv | hc | hcached)],
+        );
+        assert_eq!(classify_rebar_vram_bytes(&orin), 64 * GIB);
+        assert!(classify_vulkan_unified_memory(
+            vk::PhysicalDeviceType::INTEGRATED_GPU,
+            &orin
+        ));
+
+        // 6. Software rasterizer (`CPU`) or integrated GPU without HOST_VISIBLE DEVICE_LOCAL
+        //    must not report unified memory.
+        assert!(!classify_vulkan_unified_memory(
+            vk::PhysicalDeviceType::CPU,
+            &orin
+        ));
+        let non_hv_igpu = make_mem_props(&[(4 * GIB, heap_dl)], &[(0, dl)]);
+        assert!(!classify_vulkan_unified_memory(
+            vk::PhysicalDeviceType::INTEGRATED_GPU,
+            &non_hv_igpu
+        ));
+        assert_eq!(classify_rebar_vram_bytes(&non_hv_igpu), 0);
+    }
+
+    /// Live consistency check on `shared_device()`: every ReBAR and unified-memory accessor
+    /// agrees across `SharedGpu`, `VulkanShared`, `adapter_*`, and `device_*`.
+    #[test]
+    fn shared_device_memory_topology_accessors_agree() {
+        let Some(shared) = crate::shared_device() else {
+            eprintln!("no GPU adapter on this machine; nothing to assert");
+            return;
+        };
+        let rebar = shared.rebar_vram_bytes();
+        assert!(
+            rebar == 0 || rebar >= crate::REBAR_MIN_BYTES,
+            "rebar_vram_bytes must be 0 or >= 256 MiB, got {rebar}"
+        );
+        assert_eq!(rebar, crate::adapter_rebar_vram_bytes(&shared.adapter));
+        assert_eq!(rebar, crate::device_rebar_vram_bytes(&shared.device));
+        let unified = shared.is_unified_memory();
+        if let Some(vk) = &shared.vulkan {
+            assert_eq!(rebar, vk.rebar_vram_bytes());
+            assert_eq!(unified, vk.is_unified_memory());
+            assert_eq!(unified, crate::device_is_unified_memory(&shared.device));
+            assert_eq!(unified, crate::adapter_is_unified_memory(&shared.adapter));
+        }
+        eprintln!(
+            "[memory-topology] {}: rebar_vram_bytes={} MiB, unified={}",
+            shared.adapter.get_info().name,
+            rebar / (1024 * 1024),
+            unified
         );
     }
 }
