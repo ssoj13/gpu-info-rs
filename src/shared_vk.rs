@@ -487,7 +487,10 @@ pub(crate) fn vulkan_adapter_rebar_vram_bytes(adapter: &wgpu::Adapter) -> u64 {
     let Some(hal) = (unsafe { adapter.as_hal::<Vulkan>() }) else {
         return 0;
     };
-    raw_rebar_vram_bytes(hal.shared_instance().raw_instance(), hal.raw_physical_device())
+    raw_rebar_vram_bytes(
+        hal.shared_instance().raw_instance(),
+        hal.raw_physical_device(),
+    )
 }
 
 /// PCIe ReBAR / host-visible `DEVICE_LOCAL` VRAM aperture size (>= 256 MiB) of a Vulkan
@@ -498,7 +501,10 @@ pub(crate) fn vulkan_device_rebar_vram_bytes(device: &wgpu::Device) -> u64 {
     let Some(hal) = (unsafe { device.as_hal::<Vulkan>() }) else {
         return 0;
     };
-    raw_rebar_vram_bytes(hal.shared_instance().raw_instance(), hal.raw_physical_device())
+    raw_rebar_vram_bytes(
+        hal.shared_instance().raw_instance(),
+        hal.raw_physical_device(),
+    )
 }
 
 /// Whether a Vulkan `wgpu::Adapter` uses unified memory (`None` when `adapter` is not Vulkan).
@@ -618,7 +624,14 @@ pub(crate) fn open_shared(
     adapter: &wgpu::Adapter,
     features: wgpu::Features,
     limits: &wgpu::Limits,
+    caps: crate::SharedDeviceCaps,
 ) -> Option<(wgpu::Device, wgpu::Queue, VulkanShared)> {
+    if !caps.needs_custom_vk_open() {
+        return None;
+    }
+    let want_video = caps.contains(crate::SharedDeviceCaps::VIDEO_DECODE);
+    let want_interop = caps.contains(crate::SharedDeviceCaps::EXTERNAL_INTEROP);
+    let want_dedicated_compute = caps.contains(crate::SharedDeviceCaps::DEDICATED_COMPUTE);
     // SAFETY (both blocks): `as_hal` yields the adapter wgpu is already using; we only read from
     // it, and the guard is dropped before the device is adopted. `open_with_callback`'s contract
     // is that the callback may add, never remove - which is what the closure below does.
@@ -650,45 +663,58 @@ pub(crate) fn open_shared(
 
     let (video_ext, decode, compute, interop_queue, sync2_on, external_interop, open) = unsafe {
         let hal = adapter.as_hal::<Vulkan>()?;
-        let raw_video_ext = present_video_ext(&hal);
-        let has_video_core = VIDEO_CORE.iter().all(|e| raw_video_ext.contains(e));
-        let decode = if !has_video_core {
-            log::info!("gpu-info: adapter has no Vulkan video extensions; opening without shared decode queue");
+        let decode = if !want_video {
             None
         } else {
-            match decode_family(&hal) {
-                None => {
-                    log::info!(
-                        "gpu-info: adapter has no Vulkan video-decode queue family; opening without shared decode queue"
-                    );
-                    None
+            let raw_video_ext = present_video_ext(&hal);
+            let has_video_core = VIDEO_CORE.iter().all(|e| raw_video_ext.contains(e));
+            if !has_video_core {
+                log::info!(
+                    "gpu-info: adapter has no Vulkan video extensions; opening without shared decode queue"
+                );
+                None
+            } else {
+                match decode_family(&hal) {
+                    None => {
+                        log::info!(
+                            "gpu-info: adapter has no Vulkan video-decode queue family; opening without shared decode queue"
+                        );
+                        None
+                    }
+                    // A decode queue that IS the renderer's queue is not a shared device, it is two
+                    // unsynchronised submitters wearing one handle. Refuse sharing that queue loudly:
+                    // `vkQueueSubmit` is externally synchronised and nothing downstream could detect this.
+                    Some(family) if family == WGPU_FAMILY => {
+                        log::warn!(
+                            "gpu-info: the only video-decode family ({family}) is the one wgpu renders on; \
+                             disabling shared video decode so a decoder and the renderer never submit to \
+                             one queue from two threads"
+                        );
+                        None
+                    }
+                    Some(family) => Some(family),
                 }
-                // A decode queue that IS the renderer's queue is not a shared device, it is two
-                // unsynchronised submitters wearing one handle. Refuse sharing that queue loudly:
-                // `vkQueueSubmit` is externally synchronised and nothing downstream could detect this.
-                Some(family) if family == WGPU_FAMILY => {
-                    log::warn!(
-                        "gpu-info: the only video-decode family ({family}) is the one wgpu renders on; \
-                         disabling shared video decode so a decoder and the renderer never submit to \
-                         one queue from two threads"
-                    );
-                    None
-                }
-                Some(family) => Some(family),
             }
         };
         let video_ext = if decode.is_some() {
-            raw_video_ext
+            present_video_ext(&hal)
         } else {
             Vec::new()
         };
         let vp9_on = video_ext.contains(&c"VK_KHR_video_decode_vp9");
 
-        let interop = present_interop_ext(&hal);
-        if decode.is_none() && interop.extensions.is_empty() {
+        let interop = if want_interop {
+            present_interop_ext(&hal)
+        } else {
+            InteropNegotiation {
+                extensions: Vec::new(),
+                external_interop: false,
+            }
+        };
+        if decode.is_none() && interop.extensions.is_empty() && !want_dedicated_compute {
             log::info!(
-                "gpu-info: Vulkan adapter exposes neither video decode nor external interop \
-                 extensions; using standard wgpu device creation"
+                "gpu-info: Vulkan adapter exposes neither requested video decode nor external \
+                 interop extensions; using standard wgpu device creation"
             );
             return None;
         }
@@ -699,16 +725,19 @@ pub(crate) fn open_shared(
         // (`adapter.rs`, `let family_index = 0; //TODO`), which is exactly the kind of fact that
         // must be read rather than assumed.
         let queue_families = families(&hal);
-        // A compute queue for whoever reads a decoded picture in place. A family of its own is
-        // best; failing that, a SECOND queue in wgpu's family, which is ours because wgpu keeps
-        // index 0; failing that, none - and a consumer is told so rather than handed the
-        // renderer's queue.
-        let compute = match compute_family(&queue_families, WGPU_FAMILY, decode) {
-            Some(f) => Some((f, 0)),
-            None => queue_families
-                .get(WGPU_FAMILY as usize)
-                .filter(|f| f.queue_count >= 2)
-                .map(|_| (WGPU_FAMILY, 1)),
+        // A compute queue for whoever reads a decoded picture in place or requests a dedicated
+        // auxiliary compute queue. A family of its own is best; failing that, a SECOND queue in
+        // wgpu's family, which is ours because wgpu keeps index 0; failing that, none.
+        let compute = if want_dedicated_compute || decode.is_some() {
+            match compute_family(&queue_families, WGPU_FAMILY, decode) {
+                Some(f) => Some((f, 0)),
+                None => queue_families
+                    .get(WGPU_FAMILY as usize)
+                    .filter(|f| f.queue_count >= 2)
+                    .map(|_| (WGPU_FAMILY, 1)),
+            }
+        } else {
+            None
         };
         if decode.is_some() && compute.is_none() {
             log::warn!(
@@ -869,7 +898,11 @@ pub(crate) fn open_shared(
             main_queue,
             decode_queue: decode.map(|d| (d, 0)),
             compute_queue: compute,
-            interop_queue: if external_interop { interop_queue } else { None },
+            interop_queue: if external_interop {
+                interop_queue
+            } else {
+                None
+            },
             video_extensions: video_ext,
             device_extensions: all_extensions
                 .lock()
@@ -1252,22 +1285,18 @@ mod tests {
         );
 
         // 1. Vulkan 1.3 modern GPU with both platform extensions -> only platform extensions needed.
-        let vk13 = negotiate_interop_extensions(
-            vk::API_VERSION_1_3,
-            false,
-            vk::API_VERSION_1_3,
-            |ext| ext == mem_plat || ext == sem_plat,
-        );
+        let vk13 =
+            negotiate_interop_extensions(vk::API_VERSION_1_3, false, vk::API_VERSION_1_3, |ext| {
+                ext == mem_plat || ext == sem_plat
+            });
         assert!(vk13.external_interop);
         assert_eq!(vk13.extensions, vec![mem_plat, sem_plat]);
 
         // 2. Vulkan 1.1 device -> adds `VK_KHR_timeline_semaphore` alongside platform extensions.
-        let vk11 = negotiate_interop_extensions(
-            vk::API_VERSION_1_1,
-            false,
-            vk::API_VERSION_1_1,
-            |ext| ext == mem_plat || ext == sem_plat || ext == EXT_TIMELINE_SEMAPHORE,
-        );
+        let vk11 =
+            negotiate_interop_extensions(vk::API_VERSION_1_1, false, vk::API_VERSION_1_1, |ext| {
+                ext == mem_plat || ext == sem_plat || ext == EXT_TIMELINE_SEMAPHORE
+            });
         assert!(vk11.external_interop);
         assert!(vk11.extensions.contains(&mem_plat));
         assert!(vk11.extensions.contains(&sem_plat));
@@ -1276,18 +1305,14 @@ mod tests {
 
         // 3. Vulkan 1.0 device + `VK_KHR_get_physical_device_properties2` on instance -> adds all
         //    `< 1.1` and `< 1.2` base extensions without duplicates.
-        let vk10_full = negotiate_interop_extensions(
-            vk::API_VERSION_1_0,
-            true,
-            vk::API_VERSION_1_0,
-            |ext| {
+        let vk10_full =
+            negotiate_interop_extensions(vk::API_VERSION_1_0, true, vk::API_VERSION_1_0, |ext| {
                 ext == mem_plat
                     || ext == sem_plat
                     || ext == EXT_TIMELINE_SEMAPHORE
                     || ext == EXT_SEMAPHORE_VK10_PREREQ
                     || EXT_MEMORY_VK10_PREREQS.contains(&ext)
-            },
-        );
+            });
         assert!(vk10_full.external_interop);
         for req in EXT_MEMORY_VK10_PREREQS {
             assert!(vk10_full.extensions.contains(&req));
@@ -1299,32 +1324,24 @@ mod tests {
 
         // 4. Vulkan 1.0 instance WITHOUT `VK_KHR_get_physical_device_properties2` cannot query UUID,
         //    so `external_interop` must be false even when device extensions exist.
-        let vk10_no_uuid = negotiate_interop_extensions(
-            vk::API_VERSION_1_0,
-            false,
-            vk::API_VERSION_1_0,
-            |_| true,
-        );
+        let vk10_no_uuid =
+            negotiate_interop_extensions(vk::API_VERSION_1_0, false, vk::API_VERSION_1_0, |_| true);
         assert!(!vk10_no_uuid.external_interop);
 
         // 5. Partial adapter (external semaphore only, no external memory) -> enables semaphore
         //    for GL interop without failing `vkCreateDevice`, while `external_interop` stays false.
-        let sem_only = negotiate_interop_extensions(
-            vk::API_VERSION_1_3,
-            false,
-            vk::API_VERSION_1_3,
-            |ext| ext == sem_plat,
-        );
+        let sem_only =
+            negotiate_interop_extensions(vk::API_VERSION_1_3, false, vk::API_VERSION_1_3, |ext| {
+                ext == sem_plat
+            });
         assert!(!sem_only.external_interop);
         assert_eq!(sem_only.extensions, vec![sem_plat]);
 
         // 6. Non-interop software adapter -> zero extensions requested, `external_interop == false`.
-        let none = negotiate_interop_extensions(
-            vk::API_VERSION_1_3,
-            false,
-            vk::API_VERSION_1_3,
-            |_| false,
-        );
+        let none =
+            negotiate_interop_extensions(vk::API_VERSION_1_3, false, vk::API_VERSION_1_3, |_| {
+                false
+            });
         assert!(!none.external_interop);
         assert!(none.extensions.is_empty());
     }
@@ -1504,10 +1521,16 @@ mod tests {
 
         // 2. Discrete GPU WITH ReBAR exactly at the 256 MiB threshold.
         let min_rebar = make_mem_props(
-            &[(256 * MIB, heap_dl), (32 * GIB, vk::MemoryHeapFlags::empty())],
+            &[
+                (256 * MIB, heap_dl),
+                (32 * GIB, vk::MemoryHeapFlags::empty()),
+            ],
             &[(0, dl | hv | hc), (1, hv | hc)],
         );
-        assert_eq!(classify_rebar_vram_bytes(&min_rebar), crate::REBAR_MIN_BYTES);
+        assert_eq!(
+            classify_rebar_vram_bytes(&min_rebar),
+            crate::REBAR_MIN_BYTES
+        );
         assert!(!classify_vulkan_unified_memory(
             vk::PhysicalDeviceType::DISCRETE_GPU,
             &min_rebar
@@ -1520,7 +1543,12 @@ mod tests {
                 (12 * GIB, heap_dl),
                 (64 * GIB, vk::MemoryHeapFlags::empty()),
             ],
-            &[(0, dl), (0, dl | hv | hc), (0, dl | hv | hc | hcached), (1, hv | hc)],
+            &[
+                (0, dl),
+                (0, dl | hv | hc),
+                (0, dl | hv | hc | hcached),
+                (1, hv | hc),
+            ],
         );
         assert_eq!(classify_rebar_vram_bytes(&full_rebar), 12 * GIB);
         assert!(!classify_vulkan_unified_memory(
@@ -1538,10 +1566,7 @@ mod tests {
 
         // 5. Jetson AGX Orin unified LPDDR5 (`INTEGRATED_GPU` + `DEVICE_LOCAL | HOST_VISIBLE |
         //    HOST_COHERENT | HOST_CACHED`).
-        let orin = make_mem_props(
-            &[(64 * GIB, heap_dl)],
-            &[(0, dl | hv | hc | hcached)],
-        );
+        let orin = make_mem_props(&[(64 * GIB, heap_dl)], &[(0, dl | hv | hc | hcached)]);
         assert_eq!(classify_rebar_vram_bytes(&orin), 64 * GIB);
         assert!(classify_vulkan_unified_memory(
             vk::PhysicalDeviceType::INTEGRATED_GPU,

@@ -121,12 +121,12 @@ pub use pool::{Gate, OwnedPermit, Permit, Pooled, ResourcePool};
 pub use resources::{
     Batch, Buffer, BufferSpec, Prepared, ResourceError, Resources, Spec, Texture, TextureSpec,
 };
-/// Windows RAM via `GlobalMemoryStatusEx` (a syscall, not a `wmic` process spawn) — see [`win_mem`].
-#[cfg(windows)]
-mod win_mem;
 /// Browser RAM (wasm32 / wasm64 page): `navigator.deviceMemory` bounded by the address space.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod web_mem;
+/// Windows RAM via `GlobalMemoryStatusEx` (a syscall, not a `wmic` process spawn) — see [`win_mem`].
+#[cfg(windows)]
+mod win_mem;
 
 /// The displays' ICC profiles from the OS (OCIO's `SystemMonitors` source), wgpu-free.
 pub mod displays;
@@ -561,6 +561,186 @@ impl WorkContext {
 #[cfg(feature = "wgpu")]
 static DEVICE_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Optional capabilities requested when [`shared_device`] creates the process-wide logical GPU
+/// device.
+///
+/// Defaults to [`Self::ALL`] so every existing consumer (`ffmpeg-rs` hardware video decode,
+/// `nv-wgpu` CUDA/OptiX external interop, `render-rs` hardware ray query) keeps working unchanged.
+/// Hosts that only need standard wgpu graphics and compute (for example a 2D studio viewer) can
+/// call [`set_shared_device_caps`] with [`Self::GRAPHICS_COMPUTE`] before the first
+/// [`shared_device`] call to skip extra Vulkan queues, video/interop extensions, and ray query
+/// (~200 ms faster cold `vkCreateDevice` on Windows NVIDIA drivers).
+#[cfg(feature = "wgpu")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SharedDeviceCaps(u32);
+
+#[cfg(feature = "wgpu")]
+impl SharedDeviceCaps {
+    /// Lightweight 1-queue wgpu graphics + compute device (skips video decode, external interop,
+    /// dedicated auxiliary compute queue, and experimental ray query).
+    pub const GRAPHICS_COMPUTE: Self = Self(0);
+    /// Request Vulkan video decode extensions (`VK_KHR_video_*`) and a dedicated decode queue.
+    pub const VIDEO_DECODE: Self = Self(1 << 0);
+    /// Request platform external memory / timeline-semaphore interop extensions (`nv-wgpu` / GL)
+    /// and a dedicated interop barrier queue.
+    pub const EXTERNAL_INTEROP: Self = Self(1 << 1);
+    /// Request hardware ray query (`wgpu::Features::EXPERIMENTAL_RAY_QUERY`) when supported.
+    pub const RAY_QUERY: Self = Self(1 << 2);
+    /// Reserve a dedicated non-main Vulkan compute queue alongside wgpu's main queue.
+    pub const DEDICATED_COMPUTE: Self = Self(1 << 3);
+    /// Every optional shared-device capability enabled (the default for [`shared_device`]).
+    pub const ALL: Self = Self(
+        Self::VIDEO_DECODE.0
+            | Self::EXTERNAL_INTEROP.0
+            | Self::RAY_QUERY.0
+            | Self::DEDICATED_COMPUTE.0,
+    );
+
+    /// Raw bit representation.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Constructs capabilities from raw bits, ignoring any unknown bits.
+    #[must_use]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    /// Returns `true` if all capability flags in `other` are set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` when no optional Vulkan/ray-query extensions are requested
+    /// ([`Self::GRAPHICS_COMPUTE`]).
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Bitwise union of two capability sets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Bitwise intersection of two capability sets.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Returns flags present in `self` and absent from `other`.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Whether `shared_device()` needs custom Vulkan HAL device opening (`shared_vk::open_shared`)
+    /// rather than the fast standard `adapter.request_device(...)` path.
+    #[must_use]
+    pub(crate) const fn needs_custom_vk_open(self) -> bool {
+        self.contains(Self::VIDEO_DECODE)
+            || self.contains(Self::EXTERNAL_INTEROP)
+            || self.contains(Self::DEDICATED_COMPUTE)
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl Default for SharedDeviceCaps {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl core::ops::BitOr for SharedDeviceCaps {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl core::ops::BitOrAssign for SharedDeviceCaps {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = self.union(rhs);
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl core::ops::BitAnd for SharedDeviceCaps {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        self.intersection(rhs)
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl core::ops::BitAndAssign for SharedDeviceCaps {
+    fn bitand_assign(&mut self, rhs: Self) {
+        *self = self.intersection(rhs);
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl core::fmt::Debug for SharedDeviceCaps {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SharedDeviceCaps(")?;
+        if self.is_empty() {
+            return f.write_str("GRAPHICS_COMPUTE)");
+        }
+        let mut first = true;
+        for (flag, name) in [
+            (Self::VIDEO_DECODE, "VIDEO_DECODE"),
+            (Self::EXTERNAL_INTEROP, "EXTERNAL_INTEROP"),
+            (Self::RAY_QUERY, "RAY_QUERY"),
+            (Self::DEDICATED_COMPUTE, "DEDICATED_COMPUTE"),
+        ] {
+            if self.contains(flag) {
+                if !first {
+                    f.write_str(" | ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        f.write_str(")")
+    }
+}
+
+#[cfg(feature = "wgpu")]
+static SHARED_CAPS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(SharedDeviceCaps::ALL.bits());
+
+/// Configures the optional capabilities requested when [`shared_device`] initializes.
+///
+/// Must be called before the first [`shared_device`] call in the process. Returns `true` if `caps`
+/// was applied, or `false` if [`shared_device`] has already been initialized.
+#[cfg(feature = "wgpu")]
+pub fn set_shared_device_caps(caps: SharedDeviceCaps) -> bool {
+    let _creating = DEVICE_CREATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if SHARED.get().is_some() {
+        return false;
+    }
+    SHARED_CAPS.store(caps.bits(), std::sync::atomic::Ordering::Release);
+    true
+}
+
+/// Returns the active [`SharedDeviceCaps`] profile configured for [`shared_device`].
+#[must_use]
+#[cfg(feature = "wgpu")]
+pub fn shared_device_caps() -> SharedDeviceCaps {
+    SharedDeviceCaps::from_bits_truncate(SHARED_CAPS.load(std::sync::atomic::Ordering::Acquire))
+}
+
 /// Every stable feature, minus experimental ones (which need an unsafe instance opt-in) and minus
 /// `MAPPABLE_PRIMARY_BUFFERS` (wgpu warns it is a "massive performance footgun" on a discrete GPU;
 /// nobody in the cluster maps primary buffers), so ANY adopter's fast path is satisfied without the
@@ -604,7 +784,10 @@ pub fn ray_query_request(adapter: &wgpu::Adapter) -> RayQueryRequest {
         // see that crate's `hw_accel.rs`).
         unsafe { wgpu::ExperimentalFeatures::enabled() }
     };
-    RayQueryRequest { features, experimental }
+    RayQueryRequest {
+        features,
+        experimental,
+    }
 }
 
 /// Request the high-performance, non-fallback adapter of `instance`: the real discrete GPU, not a
@@ -630,37 +813,114 @@ const fn should_fallback_to_gl(env_backends: Option<wgpu::Backends>) -> bool {
     env_backends.is_none()
 }
 
+/// Ordered backend probe stages used by [`open_shared_instance_and_adapter`].
+///
+/// When `env_backends` (`WGPU_BACKEND`) is set, probes ONLY that exact backend set with no silent
+/// fallback. When unset:
+/// - On Windows, probes `VULKAN` first (~8 ms `request_adapter`) and only initializes `DX12`
+///   (~650-780 ms `D3D12CreateDevice` enumeration across DXGI adapters) if Vulkan fails or yields
+///   only a software (`DeviceType::Cpu`) adapter, followed by `GL` as a last resort.
+/// - On non-Windows targets, probes `PRIMARY` then `GL`.
+#[cfg(feature = "wgpu")]
+fn backend_probe_order(
+    env_backends: Option<wgpu::Backends>,
+    is_windows: bool,
+) -> Vec<wgpu::Backends> {
+    if !should_fallback_to_gl(env_backends) {
+        return vec![env_backends.unwrap_or(wgpu::Backends::PRIMARY)];
+    }
+    if is_windows {
+        vec![
+            wgpu::Backends::VULKAN,
+            wgpu::Backends::DX12,
+            wgpu::Backends::GL,
+        ]
+    } else {
+        vec![wgpu::Backends::PRIMARY, wgpu::Backends::GL]
+    }
+}
+
+/// Builds an [`wgpu::InstanceDescriptor`] targeting `backends` while honoring all other wgpu
+/// instance environment variables (`WGPU_DEBUG`, `WGPU_VALIDATION`, `WGPU_DX12_*`, …).
+#[cfg(feature = "wgpu")]
+fn shared_instance_descriptor_for(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    let mut desc = desc.with_env();
+    if wgpu::Backends::from_env().is_none() {
+        desc.backends = backends;
+    }
+    desc
+}
+
 /// Build the shared/compute `wgpu::Instance` and negotiate its high-performance adapter.
 ///
-/// Uses [`shared_instance_descriptor`] (`wgpu::Backends::PRIMARY` by default, or `WGPU_BACKEND`
-/// when set) first so Windows never initializes WGL or spawns `"wgpu-hal WGL Instance Thread"`
-/// plus its hidden window on Vulkan/DX12 machines. Falls back to a `wgpu::Backends::GL` instance
-/// only when no PRIMARY adapter is available and `WGPU_BACKEND` is unset.
+/// When `WGPU_BACKEND` is explicitly set, uses [`shared_instance_descriptor`] strictly with zero
+/// silent fallback. When `WGPU_BACKEND` is unset:
+/// - On Windows, tries `Backends::VULKAN` first (accepting any hardware adapter immediately in
+///   ~8 ms without paying ~650-780 ms to enumerate DX12 adapters that would be discarded), falling
+///   back to `Backends::DX12` and then `Backends::GL` only if Vulkan fails or yields only a
+///   software (`DeviceType::Cpu`) adapter.
+/// - On other platforms, tries `Backends::PRIMARY` then falls back to `Backends::GL`.
 #[cfg(feature = "wgpu")]
-fn open_shared_instance_and_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), wgpu::RequestAdapterError> {
-    let instance = wgpu::Instance::new(shared_instance_descriptor());
-    match request_high_performance_adapter(&instance) {
-        Ok(adapter) => Ok((instance, adapter)),
-        Err(primary_err) => {
-            if !should_fallback_to_gl(wgpu::Backends::from_env()) {
-                return Err(primary_err);
-            }
-            let mut gl_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-            gl_desc.backends = wgpu::Backends::GL;
-            let gl_instance = wgpu::Instance::new(gl_desc.with_env());
-            match request_high_performance_adapter(&gl_instance) {
-                Ok(adapter) => {
-                    log::info!(
-                        "gpu-info: no PRIMARY backend adapter available ({primary_err}); \
-                         fell back to GL ({})",
-                        adapter.get_info().name
-                    );
-                    Ok((gl_instance, adapter))
+fn open_shared_instance_and_adapter()
+-> Result<(wgpu::Instance, wgpu::Adapter), wgpu::RequestAdapterError> {
+    let env_backends = wgpu::Backends::from_env();
+    let probe_order = backend_probe_order(env_backends, cfg!(windows));
+
+    if env_backends.is_some() {
+        let instance = wgpu::Instance::new(shared_instance_descriptor());
+        let adapter = request_high_performance_adapter(&instance)?;
+        return Ok((instance, adapter));
+    }
+
+    let mut software_fallback: Option<(wgpu::Instance, wgpu::Adapter)> = None;
+    let mut first_err: Option<wgpu::RequestAdapterError> = None;
+
+    for (stage_idx, backends) in probe_order.into_iter().enumerate() {
+        let instance = wgpu::Instance::new(shared_instance_descriptor_for(backends));
+        match request_high_performance_adapter(&instance) {
+            Ok(adapter) => {
+                let info = adapter.get_info();
+                if info.device_type != wgpu::DeviceType::Cpu {
+                    if stage_idx > 0 {
+                        log::info!(
+                            "gpu-info: earlier backend probe(s) yielded no hardware adapter; \
+                             selected {:?} ({})",
+                            info.backend,
+                            info.name
+                        );
+                    }
+                    return Ok((instance, adapter));
                 }
-                Err(_) => Err(primary_err),
+                log::info!(
+                    "gpu-info: {:?} probe returned software adapter ({}); continuing fallback probe",
+                    info.backend,
+                    info.name
+                );
+                if software_fallback.is_none() {
+                    software_fallback = Some((instance, adapter));
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
     }
+
+    if let Some(pair) = software_fallback {
+        return Ok(pair);
+    }
+    Err(first_err.unwrap_or(wgpu::RequestAdapterError::NotFound {
+        active_backends: wgpu::Backends::empty(),
+        requested_backends: wgpu::Backends::PRIMARY,
+        supported_backends: wgpu::Backends::empty(),
+        no_fallback_backends: wgpu::Backends::empty(),
+        no_adapter_backends: wgpu::Backends::empty(),
+        incompatible_surface_backends: wgpu::Backends::empty(),
+    }))
 }
 
 /// Cached result of THE single process-wide device negotiation. `None` = the negotiation ran and
@@ -745,38 +1005,51 @@ pub fn shared_device() -> Option<&'static SharedGpu> {
             let _creating = DEVICE_CREATION
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let ray_query = ray_query_request(&adapter);
+            let caps = shared_device_caps();
+            let ray_query = if caps.contains(SharedDeviceCaps::RAY_QUERY) {
+                ray_query_request(&adapter)
+            } else {
+                RayQueryRequest {
+                    features: wgpu::Features::empty(),
+                    experimental: wgpu::ExperimentalFeatures::disabled(),
+                }
+            };
             let features = (stable_features() & adapter.features()) | ray_query.features;
             let limits = adapter.limits();
 
-            // FIRST try the device that serves both halves: wgpu compute AND hardware video
-            // decode, so a decoded frame never has to travel through host memory to be used.
-            // Only Vulkan can do this; everywhere else we say so and take the ordinary device.
+            // FIRST try the custom Vulkan shared device when the active capability profile asks
+            // for video decode, external interop, or a dedicated compute queue. When only
+            // `SharedDeviceCaps::GRAPHICS_COMPUTE` is requested, skip custom Vulkan queue/extension
+            // setup and take the fast standard `request_device` path directly.
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some((device, queue, vulkan)) =
-                shared_vk::open_shared(&adapter, features, &limits)
-            {
-                if vulkan.decode_queue.is_none() {
-                    log::warn!(
-                        "gpu-info: shared Vulkan device opened without video-decode queue \
-                         (external_interop={}); a hardware video decoder will need its own device",
-                        vulkan.has_external_interop()
-                    );
+            if caps.needs_custom_vk_open() {
+                if let Some((device, queue, vulkan)) =
+                    shared_vk::open_shared(&adapter, features, &limits, caps)
+                {
+                    if caps.contains(SharedDeviceCaps::VIDEO_DECODE)
+                        && vulkan.decode_queue.is_none()
+                    {
+                        log::warn!(
+                            "gpu-info: shared Vulkan device opened without video-decode queue \
+                             (external_interop={}); a hardware video decoder will need its own device",
+                            vulkan.has_external_interop()
+                        );
+                    }
+                    return Some(SharedGpu {
+                        device,
+                        queue,
+                        adapter,
+                        instance,
+                        vulkan: Some(vulkan),
+                    });
                 }
-                return Some(SharedGpu {
-                    device,
-                    queue,
-                    adapter,
-                    instance,
-                    vulkan: Some(vulkan),
-                });
+                log::warn!(
+                    "gpu-info: no shared decode-capable device on the {:?} backend; a hardware decoder \
+                     will need its own device and every decoded frame will be copied through host \
+                     memory",
+                    adapter.get_info().backend
+                );
             }
-            log::warn!(
-                "gpu-info: no shared decode-capable device on the {:?} backend; a hardware decoder \
-                 will need its own device and every decoded frame will be copied through host \
-                 memory",
-                adapter.get_info().backend
-            );
             let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("gpu-info shared device"),
                 required_features: features,
@@ -1141,6 +1414,81 @@ mod tests {
         }
     }
 
+    /// Windows auto-probe order tries Vulkan first (avoiding ~650-780 ms wasted DX12 adapter
+    /// enumeration), then falls back to DX12 and GL. Explicit `WGPU_BACKEND` never falls back.
+    #[test]
+    fn backend_probe_order_prefers_vulkan_on_windows_and_respects_env() {
+        assert_eq!(
+            backend_probe_order(None, true),
+            vec![
+                wgpu::Backends::VULKAN,
+                wgpu::Backends::DX12,
+                wgpu::Backends::GL,
+            ]
+        );
+        assert_eq!(
+            backend_probe_order(None, false),
+            vec![wgpu::Backends::PRIMARY, wgpu::Backends::GL]
+        );
+        for explicit in [
+            wgpu::Backends::VULKAN,
+            wgpu::Backends::DX12,
+            wgpu::Backends::PRIMARY,
+            wgpu::Backends::GL,
+        ] {
+            assert_eq!(backend_probe_order(Some(explicit), true), vec![explicit]);
+            assert_eq!(backend_probe_order(Some(explicit), false), vec![explicit]);
+        }
+    }
+
+    /// `SharedDeviceCaps` presets, bitmask ops, and custom-Vulkan routing invariants.
+    #[test]
+    fn shared_device_caps_presets_and_routing() {
+        assert_eq!(SharedDeviceCaps::default(), SharedDeviceCaps::ALL);
+        assert!(SharedDeviceCaps::GRAPHICS_COMPUTE.is_empty());
+        assert!(!SharedDeviceCaps::GRAPHICS_COMPUTE.needs_custom_vk_open());
+
+        assert!(SharedDeviceCaps::ALL.contains(SharedDeviceCaps::VIDEO_DECODE));
+        assert!(SharedDeviceCaps::ALL.contains(SharedDeviceCaps::EXTERNAL_INTEROP));
+        assert!(SharedDeviceCaps::ALL.contains(SharedDeviceCaps::RAY_QUERY));
+        assert!(SharedDeviceCaps::ALL.contains(SharedDeviceCaps::DEDICATED_COMPUTE));
+        assert!(SharedDeviceCaps::ALL.needs_custom_vk_open());
+
+        // Ray query alone runs on standard `adapter.request_device`, no custom Vulkan HAL open.
+        assert!(!SharedDeviceCaps::RAY_QUERY.needs_custom_vk_open());
+        assert!(SharedDeviceCaps::VIDEO_DECODE.needs_custom_vk_open());
+        assert!(SharedDeviceCaps::EXTERNAL_INTEROP.needs_custom_vk_open());
+        assert!(SharedDeviceCaps::DEDICATED_COMPUTE.needs_custom_vk_open());
+
+        let combo = SharedDeviceCaps::VIDEO_DECODE | SharedDeviceCaps::RAY_QUERY;
+        assert!(combo.contains(SharedDeviceCaps::VIDEO_DECODE));
+        assert!(combo.contains(SharedDeviceCaps::RAY_QUERY));
+        assert!(!combo.contains(SharedDeviceCaps::EXTERNAL_INTEROP));
+        assert_eq!(
+            combo.difference(SharedDeviceCaps::VIDEO_DECODE),
+            SharedDeviceCaps::RAY_QUERY
+        );
+        assert_eq!(
+            SharedDeviceCaps::from_bits_truncate(u32::MAX),
+            SharedDeviceCaps::ALL
+        );
+        assert_eq!(
+            format!("{:?}", SharedDeviceCaps::GRAPHICS_COMPUTE),
+            "SharedDeviceCaps(GRAPHICS_COMPUTE)"
+        );
+        assert!(format!("{:?}", SharedDeviceCaps::ALL).contains("VIDEO_DECODE"));
+    }
+
+    /// Calling `set_shared_device_caps` after `shared_device()` has initialized must return `false`
+    /// without mutating the active profile.
+    #[test]
+    fn set_shared_device_caps_returns_false_after_init() {
+        let _ = shared_device();
+        let before = shared_device_caps();
+        assert!(!set_shared_device_caps(SharedDeviceCaps::GRAPHICS_COMPUTE));
+        assert_eq!(shared_device_caps(), before);
+    }
+
     /// GPU-free OnceLock idempotency: repeated calls yield the same cached state (both `Some`
     /// or both `None`) and a pointer-stable `&'static`. Safe even without a GPU (returns `None`).
     #[test]
@@ -1171,11 +1519,25 @@ mod tests {
             return;
         };
         let request = ray_query_request(&gpu.adapter);
-        let supported = gpu.adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
-        assert_eq!(request.features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY), supported);
-        assert_eq!(request.features.is_empty(), !supported, "nothing but ray query is requested");
+        let supported = gpu
+            .adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
         assert_eq!(
-            gpu.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+            request
+                .features
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+            supported
+        );
+        assert_eq!(
+            request.features.is_empty(),
+            !supported,
+            "nothing but ray query is requested"
+        );
+        assert_eq!(
+            gpu.device
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
             supported,
             "the shared device must carry ray query exactly when the adapter supports it"
         );

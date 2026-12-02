@@ -77,6 +77,7 @@ pub(crate) fn open_shared(
     _adapter: &wgpu::Adapter,
     _features: wgpu::Features,
     _limits: &wgpu::Limits,
+    _caps: crate::SharedDeviceCaps,
 ) -> Option<(wgpu::Device, wgpu::Queue, VulkanShared)> {
     None
 }
