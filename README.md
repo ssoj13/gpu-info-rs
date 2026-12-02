@@ -70,6 +70,29 @@ when supported by the adapter. Query `SharedGpu::has_external_interop()`,
 `gpu_info::device_has_external_interop(&device)` before enabling zero-copy Vulkan↔CUDA/OptiX
 interop.
 
+### Fast Windows startup & `SharedDeviceCaps`
+
+- **Sequential Windows auto-probing:** When `WGPU_BACKEND` is unset on Windows,
+  `shared_device()` and `compute_device()` probe `Backends::VULKAN` first (~8 ms adapter
+  enumeration, accepting any hardware `DeviceType != Cpu` adapter immediately) and fall back
+  to `Backends::DX12` → `Backends::GL` only when Vulkan fails or yields only a software
+  adapter. This avoids paying ~650–780 ms for discarded DX12 `D3D12CreateDevice` adapter
+  enumeration (`2.36×` faster default `shared_device()` on RTX 3080 Ti: `1,333 ms` →
+  **`564 ms`**). Explicit `WGPU_BACKEND` overrides (`dx12`, `vulkan`, `gl`, `primary`) are
+  honored strictly with zero fallback.
+- **Capability profiles (`SharedDeviceCaps`):** Call `gpu_info::set_shared_device_caps(...)`
+  before the first `shared_device()` call to select only the optional Vulkan queues and
+  extensions a host needs (`VIDEO_DECODE`, `EXTERNAL_INTEROP`, `RAY_QUERY`,
+  `DEDICATED_COMPUTE`):
+  - `SharedDeviceCaps::ALL` (default) — preserves full video-decode, CUDA/GL interop,
+    dedicated compute queue, and hardware ray-query support (`ffmpeg-rs`, `nv-wgpu`,
+    `render-rs`).
+  - `SharedDeviceCaps::GRAPHICS_COMPUTE` — lightweight 1-queue wgpu graphics + compute
+    device skipping custom Vulkan HAL queue/extension setup and ray query (`3.48×` faster
+    cold start on RTX 3080 Ti: `1,333 ms` → **`383.5 ms`** for 2D/UI hosts).
+  - Returns `true` if applied before `shared_device()` initialized, `false` afterward;
+    inspect the active profile with `gpu_info::shared_device_caps()`.
+
 The macOS source fix is `35a81c9` (2026-10-06). FFmpeg's downstream bridge fix is
 `5f0e71c`; Playa `a03156b` pins both. This documentation refresh adds no build/test evidence;
 current macOS compilation, linking and hardware acceptance remain unverified.

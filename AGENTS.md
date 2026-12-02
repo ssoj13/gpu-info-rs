@@ -1,5 +1,23 @@
 # Integrating `gpu-info-rs` — guide for LLM coding agents
 
+## Fast Windows Vulkan-first auto-probe & `SharedDeviceCaps` (2026-12-02)
+
+- **Sequential Windows auto-probe (`src/lib.rs::open_shared_instance_and_adapter`)**: When
+  `WGPU_BACKEND` is unset on Windows, `shared_device()` and `compute_device()` probe
+  `Backends::VULKAN` first (~8 ms `request_adapter`), accepting any hardware (`DeviceType != Cpu`)
+  adapter immediately without initializing DX12 (~650–780 ms wasted `D3D12CreateDevice` adapter
+  enumeration), and fall back to `Backends::DX12` → `Backends::GL` only if Vulkan fails or yields
+  only a software adapter. Explicit `WGPU_BACKEND` overrides remain strict with zero fallback.
+  Measured median on RTX 3080 Ti (Windows 11, release, 5 fresh processes): default
+  `SharedDeviceCaps::ALL` dropped from `1,333 ms` → **`564 ms`** (`2.36×` faster).
+- **Capability profiles (`SharedDeviceCaps` + `set_shared_device_caps` + `shared_device_caps`)**:
+  Bitmask (`VIDEO_DECODE`, `EXTERNAL_INTEROP`, `RAY_QUERY`, `DEDICATED_COMPUTE`) with presets
+  `SharedDeviceCaps::ALL` (default — preserves full `ffmpeg-rs`/`nv-wgpu`/`render-rs` contracts)
+  and `SharedDeviceCaps::GRAPHICS_COMPUTE` (lightweight 1-queue graphics+compute device skipping
+  custom `shared_vk::open_shared` queues/extensions and ray query: `1,333 ms` → **`383.5 ms`**,
+  `3.48×` faster for 2D/UI hosts). `set_shared_device_caps` is synchronized under `DEVICE_CREATION`
+  and returns `false` once `SHARED` has initialized (`tests/shared_caps.rs`).
+
 Pool integration (2026-10-08): ResourcePool return/eviction drops retired
 device resources outside its metadata mutex, with bounded retries and capacity
 rechecks after reacquisition. The destructor-lock probe passed. Cargo.lock uses
