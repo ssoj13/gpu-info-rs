@@ -752,10 +752,16 @@ mod slot_wait_tests {
         };
 
         assert!(!entry.validations_settled());
-        assert!(!Arc::ptr_eq(&entry.active_submission().signal, &recovery_signal));
+        assert!(!Arc::ptr_eq(
+            &entry.active_submission().signal,
+            &recovery_signal
+        ));
 
         entry.recovery = Some(recovery);
-        assert!(Arc::ptr_eq(&entry.active_submission().signal, &recovery_signal));
+        assert!(Arc::ptr_eq(
+            &entry.active_submission().signal,
+            &recovery_signal
+        ));
         assert!(!entry.validations_settled());
 
         ready.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -803,9 +809,7 @@ mod slot_wait_tests {
         // Non-zero timeout expires cleanly when 2 free slots are requested (`max_pending = 1`)
         // and `signal2` has not completed yet.
         assert_eq!(
-            queue
-                .wait_for_slots(2, Duration::from_millis(3))
-                .unwrap(),
+            queue.wait_for_slots(2, Duration::from_millis(3)).unwrap(),
             0
         );
         assert_eq!(queue.pending(), 2);
@@ -823,9 +827,7 @@ mod slot_wait_tests {
         });
         let started = Instant::now();
         assert_eq!(
-            queue
-                .wait_for_slots(2, Duration::from_millis(500))
-                .unwrap(),
+            queue.wait_for_slots(2, Duration::from_millis(500)).unwrap(),
             1
         );
         assert!(started.elapsed() < Duration::from_millis(250));

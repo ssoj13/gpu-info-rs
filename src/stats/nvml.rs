@@ -97,7 +97,9 @@ pub fn query_all() -> Vec<(String, NvmlStats)> {
         if unsafe { (lib.handle)(index, &mut device) } != NVML_SUCCESS {
             continue;
         }
-        let name = lib.name_of(device).unwrap_or_else(|| format!("NVIDIA GPU {index}"));
+        let name = lib
+            .name_of(device)
+            .unwrap_or_else(|| format!("NVIDIA GPU {index}"));
         if let Some(stats) = lib.sample_device(device) {
             out.push((name, stats));
         }

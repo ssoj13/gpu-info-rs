@@ -23,10 +23,20 @@ pub struct OpticalFlow {
     pub index: u32,
 }
 
-#[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 pub use vulkan::*;
 
-#[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 mod vulkan {
     use super::OpticalFlow;
     use crate::shared_vk::WGPU_FAMILY;
@@ -59,7 +69,10 @@ mod vulkan {
 
     /// The first queue family carrying `VK_QUEUE_OPTICAL_FLOW_BIT_NV` with at least one queue that is not
     /// `wgpu_family` (OPERATOR-APPROVAL A5: a family shared with wgpu is not opened in v1), `None` otherwise.
-    pub fn optical_flow_family(families: &[vk::QueueFamilyProperties], wgpu_family: u32) -> Option<u32> {
+    pub fn optical_flow_family(
+        families: &[vk::QueueFamilyProperties],
+        wgpu_family: u32,
+    ) -> Option<u32> {
         families
             .iter()
             .zip(0u32..)
@@ -73,7 +86,12 @@ mod vulkan {
 
     /// The optical-flow family to open: the extension and its feature reported, a family found, and Vulkan 1.3 (where
     /// `VK_KHR_synchronization2` / `VK_KHR_format_feature_flags2`, which the extension needs, are core; C.17).
-    pub fn wants_optical_flow(extension: bool, feature: bool, family: Option<u32>, api: u32) -> Option<u32> {
+    pub fn wants_optical_flow(
+        extension: bool,
+        feature: bool,
+        family: Option<u32>,
+        api: u32,
+    ) -> Option<u32> {
         (extension && feature && api >= vk::API_VERSION_1_3)
             .then_some(family)
             .flatten()
@@ -108,9 +126,20 @@ mod vulkan {
         adapter: &wgpu::Adapter,
         features: wgpu::Features,
         limits: &wgpu::Limits,
-    ) -> Result<(wgpu::Device, wgpu::Queue, Option<OpticalFlow>, Option<VulkanHandles>), String> {
+    ) -> Result<
+        (
+            wgpu::Device,
+            wgpu::Queue,
+            Option<OpticalFlow>,
+            Option<VulkanHandles>,
+        ),
+        String,
+    > {
         let refused = |error: &dyn core::fmt::Display| {
-            format!("cannot create compute device on {}: {error}", adapter.get_info().name)
+            format!(
+                "cannot create compute device on {}: {error}",
+                adapter.get_info().name
+            )
         };
         let enabled = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::ffi::CString>::new()));
         let writer = std::sync::Arc::clone(&enabled);
@@ -124,7 +153,8 @@ mod vulkan {
         let opened = unsafe {
             let Some(hal) = adapter.as_hal::<Vulkan>() else {
                 let (device, queue) =
-                    pollster::block_on(crate::request_max_device(adapter, features)).map_err(|e| refused(&e))?;
+                    pollster::block_on(crate::request_max_device(adapter, features))
+                        .map_err(|e| refused(&e))?;
                 return Ok((device, queue, None, None));
             };
             let caps = hal.physical_device_capabilities();
@@ -163,7 +193,11 @@ mod vulkan {
                             *args.create_info = taken.push_next(of_ref);
                         }
                         if let Ok(mut all) = writer.lock() {
-                            *all = args.extensions.iter().map(|e| std::ffi::CString::from(*e)).collect();
+                            *all = args
+                                .extensions
+                                .iter()
+                                .map(|e| std::ffi::CString::from(*e))
+                                .collect();
                         }
                     })),
                 )
@@ -180,10 +214,15 @@ mod vulkan {
             // assumed from the request.
             let on = enabled
                 .lock()
-                .map(|all| all.iter().any(|e| e.as_c_str() == ash::nv::optical_flow::NAME))
+                .map(|all| {
+                    all.iter()
+                        .any(|e| e.as_c_str() == ash::nv::optical_flow::NAME)
+                })
                 .unwrap_or(false);
             let optical_flow = match family {
-                Some(family) if on && family != wgpu_family => Some(OpticalFlow { family, index: 0 }),
+                Some(family) if on && family != wgpu_family => {
+                    Some(OpticalFlow { family, index: 0 })
+                }
                 Some(family) => {
                     log::warn!(
                         "gpu-info: the optical-flow queue (family {family}) was requested but the device does not \
@@ -237,14 +276,21 @@ mod vulkan {
         #[test]
         fn the_dedicated_optical_flow_family_is_found() {
             let families = [
-                family(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER, 16),
+                family(
+                    vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+                    16,
+                ),
                 family(vk::QueueFlags::TRANSFER, 2),
                 family(vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER, 8),
                 family(vk::QueueFlags::VIDEO_DECODE_KHR, 1),
                 family(vk::QueueFlags::OPTICAL_FLOW_NV, 1),
             ];
             assert_eq!(optical_flow_family(&families, 0), Some(4));
-            assert_eq!(optical_flow_family(&families[..4], 0), None, "no family carries the bit");
+            assert_eq!(
+                optical_flow_family(&families[..4], 0),
+                None,
+                "no family carries the bit"
+            );
             assert_eq!(
                 optical_flow_family(&[family(vk::QueueFlags::OPTICAL_FLOW_NV, 0)], 1),
                 None,
@@ -255,7 +301,10 @@ mod vulkan {
         /// A5: the bit on wgpu's own family is not used (wgpu creates one queue there).
         #[test]
         fn the_wgpu_family_is_never_the_optical_flow_family() {
-            let families = [family(vk::QueueFlags::COMPUTE | vk::QueueFlags::OPTICAL_FLOW_NV, 2)];
+            let families = [family(
+                vk::QueueFlags::COMPUTE | vk::QueueFlags::OPTICAL_FLOW_NV,
+                2,
+            )];
             assert_eq!(optical_flow_family(&families, 0), None);
         }
 
@@ -265,10 +314,22 @@ mod vulkan {
         fn the_queue_is_wanted_only_when_everything_is_reported() {
             let v13 = vk::API_VERSION_1_3;
             assert_eq!(wants_optical_flow(true, true, Some(4), v13), Some(4));
-            assert_eq!(wants_optical_flow(false, true, Some(4), v13), None, "extension missing");
-            assert_eq!(wants_optical_flow(true, false, Some(4), v13), None, "feature missing");
+            assert_eq!(
+                wants_optical_flow(false, true, Some(4), v13),
+                None,
+                "extension missing"
+            );
+            assert_eq!(
+                wants_optical_flow(true, false, Some(4), v13),
+                None,
+                "feature missing"
+            );
             assert_eq!(wants_optical_flow(true, true, None, v13), None, "no family");
-            assert_eq!(wants_optical_flow(true, true, Some(4), vk::API_VERSION_1_2), None, "Vulkan 1.2");
+            assert_eq!(
+                wants_optical_flow(true, true, Some(4), vk::API_VERSION_1_2),
+                None,
+                "Vulkan 1.2"
+            );
         }
     }
 }

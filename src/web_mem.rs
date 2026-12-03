@@ -19,19 +19,23 @@ const WASM32_MEMORY: u64 = 65536 * 65536;
 
 /// `obj[key]` as a number, if it is one.
 fn number(obj: &JsValue, key: &str) -> Option<f64> {
-    js_sys::Reflect::get(obj, &JsValue::from_str(key)).ok()?.as_f64()
+    js_sys::Reflect::get(obj, &JsValue::from_str(key))
+        .ok()?
+        .as_f64()
 }
 
 /// The device RAM the browser reports, in bytes.
 fn device_memory() -> Option<u64> {
-    let navigator = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("navigator")).ok()?;
+    let navigator =
+        js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("navigator")).ok()?;
     let gib = number(&navigator, "deviceMemory").filter(|g| g.is_finite() && *g > 0.0)?;
     Some((gib * f64::from(1u32 << 30)) as u64)
 }
 
 /// The linear memory this module holds now, in bytes.
 fn linear_memory() -> Option<u64> {
-    let buffer = js_sys::Reflect::get(&wasm_bindgen::memory(), &JsValue::from_str("buffer")).ok()?;
+    let buffer =
+        js_sys::Reflect::get(&wasm_bindgen::memory(), &JsValue::from_str("buffer")).ok()?;
     number(&buffer, "byteLength").map(|b| b as u64)
 }
 
@@ -43,5 +47,8 @@ pub(crate) fn sys_mem() -> Option<SysMemInfo> {
         (None, false) => return None,
     };
     let held = linear_memory().unwrap_or(0).min(total);
-    Some(SysMemInfo { total_bytes: total, available_bytes: total - held })
+    Some(SysMemInfo {
+        total_bytes: total,
+        available_bytes: total - held,
+    })
 }

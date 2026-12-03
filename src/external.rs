@@ -495,8 +495,8 @@ impl SharedBuffer {
                 .handle_type(MEM_HANDLE);
             // SAFETY: the memory was allocated exportable as OPAQUE_FD and
             // `VK_KHR_external_memory_fd` is enabled (checked in `raw_memory`).
-            let raw_fd = unsafe { ext_fd.get_memory_fd(&get) }
-                .map_err(vk_error("vkGetMemoryFdKHR"))?;
+            let raw_fd =
+                unsafe { ext_fd.get_memory_fd(&get) }.map_err(vk_error("vkGetMemoryFdKHR"))?;
             if raw_fd < 0 {
                 return Err(ExternalError::Vulkan {
                     call: "vkGetMemoryFdKHR",
@@ -650,7 +650,15 @@ impl SharedBuffer {
         {
             let ExternalHandle::OpaqueWin32(owned_handle) = handle;
             // SAFETY: caller upholds `Self::import` preconditions.
-            unsafe { Self::import(device, owned_handle.as_handle(), allocation, memory_type, size) }
+            unsafe {
+                Self::import(
+                    device,
+                    owned_handle.as_handle(),
+                    allocation,
+                    memory_type,
+                    size,
+                )
+            }
         }
         #[cfg(unix)]
         {
@@ -971,8 +979,7 @@ impl SharedTimelineSemaphore {
     ) -> Result<Self, ExternalError> {
         let (raw, use_khr_timeline) = raw_semaphore(device)?;
         let owned = Self::create_empty_timeline(device, raw, use_khr_timeline)?;
-        let win32 =
-            ash::khr::external_semaphore_win32::Device::new(&owned.instance, &owned.device);
+        let win32 = ash::khr::external_semaphore_win32::Device::new(&owned.instance, &owned.device);
         let info = vk::ImportSemaphoreWin32HandleInfoKHR::default()
             .semaphore(owned.raw)
             .handle_type(SEM_HANDLE)
@@ -1079,7 +1086,11 @@ impl SharedTimelineSemaphore {
     /// by the caller (never submit to `wgpu`'s `main_queue`; use
     /// [`crate::shared_vk::VulkanShared::interop_queue`] or
     /// [`crate::shared_vk::VulkanShared::compute_queue`]).
-    pub unsafe fn signal_on_queue(&self, queue: vk::Queue, value: u64) -> Result<(), ExternalError> {
+    pub unsafe fn signal_on_queue(
+        &self,
+        queue: vk::Queue,
+        value: u64,
+    ) -> Result<(), ExternalError> {
         let signal_values = [value];
         let signal_sems = [self.raw];
         let mut timeline =
@@ -1089,8 +1100,11 @@ impl SharedTimelineSemaphore {
             .push_next(&mut timeline);
         // SAFETY: caller guarantees `queue` belongs to `self.device` and is externally
         // synchronized; `signal_sems`, `signal_values`, and `timeline` outlive `queue_submit`.
-        unsafe { self.device.queue_submit(queue, &[submit], vk::Fence::null()) }
-            .map_err(vk_error("vkQueueSubmit"))
+        unsafe {
+            self.device
+                .queue_submit(queue, &[submit], vk::Fence::null())
+        }
+        .map_err(vk_error("vkQueueSubmit"))
     }
 
     /// Enqueues a GPU-side timeline wait for `wait_value` at `wait_stage` on raw Vulkan `queue`
@@ -1117,8 +1131,11 @@ impl SharedTimelineSemaphore {
             .push_next(&mut timeline);
         // SAFETY: caller guarantees `queue` belongs to `self.device` and is externally
         // synchronized; `wait_sems`, `wait_stages`, `wait_values`, and `timeline` outlive the call.
-        unsafe { self.device.queue_submit(queue, &[submit], vk::Fence::null()) }
-            .map_err(vk_error("vkQueueSubmit"))
+        unsafe {
+            self.device
+                .queue_submit(queue, &[submit], vk::Fence::null())
+        }
+        .map_err(vk_error("vkQueueSubmit"))
     }
 }
 
@@ -1277,7 +1294,9 @@ mod tests {
         );
         imported.signal_host(20).expect("imported signal_host(20)");
         assert_eq!(
-            exported.counter_value().expect("exported observes imported signal"),
+            exported
+                .counter_value()
+                .expect("exported observes imported signal"),
             20
         );
 
@@ -1291,7 +1310,10 @@ mod tests {
                     .expect("wait_host(25)"),
                 "GPU interop queue timeline signal must become visible to imported handle"
             );
-            assert_eq!(exported.counter_value().expect("counter after GPU signal"), 25);
+            assert_eq!(
+                exported.counter_value().expect("counter after GPU signal"),
+                25
+            );
         }
     }
 
