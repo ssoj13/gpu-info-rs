@@ -1,5 +1,13 @@
 # Integrating `gpu-info-rs` — guide for LLM coding agents
 
+## Apple / iOS Metal & Surface Helpers ([`plan1.md`](plan1.md))
+
+- **Surface helpers (`src/lib.rs`)**: `preferred_surface_format` prioritizes non-sRGB `Bgra8Unorm`/`Rgba8Unorm` before `*Srgb` for 2D/UI compositors (`book-ffi`), while `preferred_surface_format_with_srgb(formats, prefer_srgb)` supports sRGB-first linear renderers; `safe_surface_usage` gates `RENDER_ATTACHMENT` on `supported.is_empty() || supported.contains(RENDER_ATTACHMENT)` and gates `STORAGE_BINDING` off `CAMetalLayer` `*Srgb`/`Bgra8*` formats.
+- **Apple / iOS memory & VRAM (`src/vram.rs`, `src/apple_mem.rs`, `src/stats/apple.rs`)**:
+  - `vram::imp::with_metal_adapter_device` gates `MTLCopyAllDevices()` on `#[cfg(target_os = "macos")]` and uses `MTLCreateSystemDefaultDevice()` on non-macOS Apple targets (`iOS`/`tvOS`/`visionOS`).
+  - `stats::apple::decode_service` filters non-finite `Device Utilization %` before clamping; `apple_mem::gpu_query` returns `None` instead of falling through to `unified: true` system RAM when a discrete GPU's VRAM cannot be read; `apple_mem::sys_mem` caps iOS available memory with `os_proc_available_memory()`; and `apple_mem::sysctl_memsize` is the `pub(crate)` SSOT validating `len == size_of::<u64>()`.
+  - `image.rs` (`expected_rgba_floats`, `readback_layout`) uses `checked_mul`/`checked_next_multiple_of` returning `GpuImageError::SizeOverflow`, and `limits.rs` (`image_bytes`, `tiling_reason`) uses `saturating_mul`. See [`plan1.md`](plan1.md).
+
 ## Fast Windows Vulkan-first auto-probe & `SharedDeviceCaps` (2026-12-02)
 
 - **Sequential Windows auto-probe (`src/lib.rs::open_shared_instance_and_adapter`)**: When

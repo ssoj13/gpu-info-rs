@@ -130,7 +130,9 @@ impl GpuLimits {
     /// channel count. Both agree on bytes.
     #[must_use]
     pub const fn image_bytes(width: u32, height: u32, bytes_per_pixel: u64) -> u64 {
-        (width as u64) * (height as u64) * bytes_per_pixel
+        (width as u64)
+            .saturating_mul(height as u64)
+            .saturating_mul(bytes_per_pixel)
     }
 
     /// Why one dispatch cannot cover the whole image — `None` when it can.
@@ -151,7 +153,11 @@ impl GpuLimits {
         height: u32,
         bytes_per_pixel: u64,
     ) -> Option<TilingReason> {
-        self.tiling_reason_rows(width, height, (width as u64) * bytes_per_pixel)
+        self.tiling_reason_rows(
+            width,
+            height,
+            (width as u64).saturating_mul(bytes_per_pixel),
+        )
     }
 
     /// [`Self::tiling_reason`] for a buffer whose rows are `row_bytes` apart: the binding is `row_bytes * height`, so
@@ -276,6 +282,20 @@ mod tests {
     fn image_bytes_is_the_one_size_fact() {
         assert_eq!(GpuLimits::image_bytes(3840, 2160, RGBA_F32), 132_710_400);
         assert_eq!(GpuLimits::image_bytes(2, 3, 4), 24);
+    }
+
+    #[test]
+    fn overflow_saturates_instead_of_wrapping() {
+        assert_eq!(
+            GpuLimits::image_bytes(u32::MAX, u32::MAX, u64::MAX),
+            u64::MAX
+        );
+        let limits = GpuLimits::new(u32::MAX, 128 << 20, 8 << 30, 6 << 30, true);
+        // Previously `(width as u64) * bytes_per_pixel` could wrap to 0 for width=2^31, bpp=2^33.
+        assert_eq!(
+            limits.tiling_reason(1 << 31, 1, 1 << 33),
+            Some(TilingReason::BufferBinding)
+        );
     }
 
     #[cfg(feature = "wgpu")]

@@ -8,6 +8,7 @@
 //! ## Quick start
 //!
 //! ```no_run
+//! # #[cfg(feature = "wgpu")] {
 //! let report = gpu_info::query();
 //! for adapter in &report.adapters {
 //!     println!(
@@ -16,6 +17,7 @@
 //!         adapter.limits.max_storage_buffers_per_shader_stage,
 //!     );
 //! }
+//! # }
 //! ```
 //!
 //! ## Migrating away from `Limits::default()`
@@ -23,10 +25,12 @@
 //! Replace the conservative default with the adapter's real maximums:
 //!
 //! ```no_run
+//! # #[cfg(feature = "wgpu")] {
 //! # async fn demo(adapter: &wgpu::Adapter) -> Result<(), wgpu::RequestDeviceError> {
 //! // Before: required_limits: wgpu::Limits::default()   // caps at 8 storage buffers
 //! let (device, queue) = gpu_info::request_max_device(adapter, wgpu::Features::empty()).await?;
 //! # let _ = (device, queue); Ok(())
+//! # }
 //! # }
 //! ```
 
@@ -401,18 +405,47 @@ pub fn device_vulkan_interop_queue(device: &wgpu::Device) -> Option<(u32, u32)> 
     }
 }
 
-/// Picks a preferred presentation format from `formats` (`Bgra8Unorm`, `Rgba8Unorm`,
-/// `Bgra8UnormSrgb`, `Rgba8UnormSrgb`, falling back to `formats.first()`).
+/// Picks a preferred presentation format from `formats`.
+///
+/// Prioritizes non-sRGB 8-bit formats (`Bgra8Unorm`, `Rgba8Unorm`) before `*Srgb`
+/// (`Bgra8UnormSrgb`, `Rgba8UnormSrgb`), falling back to `formats.first()`. This avoids
+/// unexpected hardware sRGB conversion for 2D/UI compositors (such as `book-ffi`) that upload
+/// sRGB-encoded textures and branch on `format.is_srgb()`.
+///
+/// Call [`preferred_surface_format_with_srgb`] with `prefer_srgb = true` when rendering in
+/// linear space and sRGB hardware encoding should be preferred first.
 #[must_use]
 #[cfg(feature = "wgpu")]
 pub fn preferred_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
-    const PREFERRED: [wgpu::TextureFormat; 4] = [
+    preferred_surface_format_with_srgb(formats, false)
+}
+
+/// Picks a preferred presentation format from `formats`, choosing whether `*Srgb` formats
+/// take priority (`prefer_srgb = true`) or non-sRGB 8-bit formats take priority (`false`).
+#[must_use]
+#[cfg(feature = "wgpu")]
+pub fn preferred_surface_format_with_srgb(
+    formats: &[wgpu::TextureFormat],
+    prefer_srgb: bool,
+) -> Option<wgpu::TextureFormat> {
+    const PREFER_UNORM: [wgpu::TextureFormat; 4] = [
         wgpu::TextureFormat::Bgra8Unorm,
         wgpu::TextureFormat::Rgba8Unorm,
         wgpu::TextureFormat::Bgra8UnormSrgb,
         wgpu::TextureFormat::Rgba8UnormSrgb,
     ];
-    PREFERRED
+    const PREFER_SRGB: [wgpu::TextureFormat; 4] = [
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ];
+    let preferred = if prefer_srgb {
+        &PREFER_SRGB
+    } else {
+        &PREFER_UNORM
+    };
+    preferred
         .iter()
         .copied()
         .find(|f| formats.contains(f))
@@ -421,11 +454,12 @@ pub fn preferred_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu:
 
 /// Computes safe [`wgpu::SurfaceConfiguration::usage`] flags for `format`.
 ///
-/// Always includes `RENDER_ATTACHMENT` when supported (or alone if `supported` is empty).
-/// Only includes `STORAGE_BINDING` when `want_storage` is true, `supported` advertises it,
-/// and `format` permits storage texture views (`Rgba8Unorm`, `Rgba16Float`, `Rgba32Float`).
-/// In particular, Metal `CAMetalLayer` advertises `STORAGE_BINDING` at surface-capability level
-/// while `Bgra8UnormSrgb` / `Bgra8Unorm` reject storage views during `create_view`.
+/// Includes `RENDER_ATTACHMENT` only when `supported` is empty or advertises
+/// `RENDER_ATTACHMENT`. Only includes `STORAGE_BINDING` when `want_storage` is true,
+/// `supported` advertises it, and `format` permits storage texture views (`Rgba8Unorm`,
+/// `Rgba16Float`, `Rgba32Float`). In particular, Metal `CAMetalLayer` advertises
+/// `STORAGE_BINDING` at surface-capability level while `Bgra8UnormSrgb` / `Bgra8Unorm`
+/// reject storage views during `create_view`.
 #[must_use]
 #[cfg(feature = "wgpu")]
 pub fn safe_surface_usage(
@@ -433,7 +467,10 @@ pub fn safe_surface_usage(
     supported: wgpu::TextureUsages,
     want_storage: bool,
 ) -> wgpu::TextureUsages {
-    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let mut usage = wgpu::TextureUsages::empty();
+    if supported.is_empty() || supported.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+        usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+    }
     if want_storage
         && supported.contains(wgpu::TextureUsages::STORAGE_BINDING)
         && !format.is_srgb()
@@ -1642,6 +1679,20 @@ mod tests {
             Some(wgpu::TextureFormat::Bgra8Unorm)
         );
         assert_eq!(
+            preferred_surface_format_with_srgb(&caps_formats, true),
+            Some(wgpu::TextureFormat::Bgra8UnormSrgb)
+        );
+        assert_eq!(
+            preferred_surface_format_with_srgb(
+                &[
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                ],
+                true,
+            ),
+            Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+        );
+        assert_eq!(
             preferred_surface_format(&[wgpu::TextureFormat::Rgba16Float]),
             Some(wgpu::TextureFormat::Rgba16Float)
         );
@@ -1671,6 +1722,32 @@ mod tests {
         assert_eq!(
             safe_surface_usage(wgpu::TextureFormat::Rgba16Float, both, false),
             wgpu::TextureUsages::RENDER_ATTACHMENT
+        );
+        // Empty supported usages still fall back to RENDER_ATTACHMENT only.
+        assert_eq!(
+            safe_surface_usage(
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::empty(),
+                true,
+            ),
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        );
+        // Non-empty supported usages lacking RENDER_ATTACHMENT must NOT force it.
+        assert_eq!(
+            safe_surface_usage(
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::STORAGE_BINDING,
+                true,
+            ),
+            wgpu::TextureUsages::STORAGE_BINDING
+        );
+        assert_eq!(
+            safe_surface_usage(
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureUsages::COPY_DST,
+                true,
+            ),
+            wgpu::TextureUsages::empty()
         );
     }
 

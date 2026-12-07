@@ -201,7 +201,7 @@ mod imp {
 }
 
 // ===========================================================================
-// Apple (macOS + iOS) — Metal via wgpu Device (`as_hal`) and `MTLCopyAllDevices`
+// Apple (macOS + iOS) — Metal via wgpu Device (`as_hal`), `MTLCopyAllDevices` / `MTLCreateSystemDefaultDevice`
 // ===========================================================================
 #[cfg(target_vendor = "apple")]
 mod imp {
@@ -226,15 +226,20 @@ mod imp {
         if info.backend != wgpu::Backend::Metal {
             return None;
         }
-        let devices = objc2_metal::MTLCopyAllDevices();
-        let matched = devices
-            .iter()
-            .find(|dev| dev.name().to_string() == info.name)
-            .or_else(|| {
-                (devices.len() == 1)
-                    .then(|| devices.iter().next())
-                    .flatten()
-            })?;
+        #[cfg(target_os = "macos")]
+        let matched = {
+            let devices = objc2_metal::MTLCopyAllDevices();
+            devices
+                .iter()
+                .find(|dev| dev.name().to_string() == info.name)
+                .or_else(|| {
+                    (devices.len() == 1)
+                        .then(|| devices.iter().next())
+                        .flatten()
+                })?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let matched = objc2_metal::MTLCreateSystemDefaultDevice()?;
         Some(f(&matched))
     }
 
@@ -331,7 +336,7 @@ pub fn vram_budget_from_context(ctx: GpuVramContext<'_>) -> Option<u64> {
 }
 
 /// Adapter-only static budget. Works on Windows (DXGI), Linux/Android (Vulkan heap sum),
-/// and Apple Metal (`MTLDevice::recommendedMaxWorkingSetSize` via `MTLCopyAllDevices`).
+/// and Apple Metal (`MTLDevice::recommendedMaxWorkingSetSize` via `MTLCopyAllDevices` on macOS / `MTLCreateSystemDefaultDevice` on iOS).
 #[must_use]
 pub fn vram_budget_bytes(adapter: &wgpu::Adapter) -> Option<u64> {
     #[cfg(windows)]

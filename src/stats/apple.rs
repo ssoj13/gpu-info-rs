@@ -94,17 +94,6 @@ unsafe extern "C" {
     fn CFRelease(cf: CFTypeRef);
 }
 
-// libSystem is always linked; `hw.memsize` is the unified-memory total.
-unsafe extern "C" {
-    fn sysctlbyname(
-        name: *const c_char,
-        oldp: *mut c_void,
-        oldlenp: *mut usize,
-        newp: *const c_void,
-        newlen: usize,
-    ) -> i32;
-}
-
 // ── RAII wrappers ──────────────────────────────────────────────────────────────────────
 
 /// A CF object obtained from a `Create`/`Copy` function, i.e. one we own and must release.
@@ -338,22 +327,11 @@ fn decode_text(value: &CfOwned) -> Option<String> {
     }
 }
 
-/// Total physical RAM via `sysctlbyname` — a syscall, not a `sysctl` process spawn.
-fn sys_memsize() -> Option<u64> {
-    let name = CString::new("hw.memsize").ok()?;
-    let mut value: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    // SAFETY: `value` and `len` are valid for the requested size; no new value is written.
-    let rc = unsafe {
-        sysctlbyname(
-            name.as_ptr(),
-            (&raw mut value).cast::<c_void>(),
-            &raw mut len,
-            ptr::null(),
-            0,
-        )
-    };
-    (rc == 0 && value > 0).then_some(value)
+fn clamp_utilization_pct(raw: f64) -> Option<f32> {
+    raw.is_finite()
+        .then_some(raw as f32)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 100.0))
 }
 
 // ── Query ──────────────────────────────────────────────────────────────────────────
@@ -371,7 +349,7 @@ fn decode_service(service: &IoObjectHandle) -> Option<GpuStats> {
         return None;
     }
 
-    let util = dict_number(&stats, "Device Utilization %").map(|v| (v as f32).clamp(0.0, 100.0));
+    let util = dict_number(&stats, "Device Utilization %").and_then(clamp_utilization_pct);
     let used = ["In use system memory", "vramUsedBytes", "usedVRAMBytes"]
         .into_iter()
         .find_map(|key| dict_number(&stats, key))
@@ -388,7 +366,7 @@ fn decode_service(service: &IoObjectHandle) -> Option<GpuStats> {
     // calling that "unified" would misreport its VRAM as system RAM.
     let unified = driver_class.starts_with("AGX") || cfg!(target_arch = "aarch64");
     let mem_total_bytes = if unified {
-        sys_memsize()
+        crate::apple_mem::sysctl_memsize()
     } else {
         service
             .search_parent_property("VRAM,totalsize")
@@ -444,8 +422,19 @@ mod tests {
 
     #[test]
     fn memsize_is_sane() {
-        let total = sys_memsize().expect("hw.memsize must answer on macOS");
+        let total = crate::apple_mem::sysctl_memsize().expect("hw.memsize must answer on macOS");
         assert!(total >= 1 << 30, "suspiciously small RAM total: {total}");
+    }
+
+    #[test]
+    fn nan_and_non_finite_utilization_are_filtered() {
+        assert_eq!(clamp_utilization_pct(f64::NAN), None);
+        assert_eq!(clamp_utilization_pct(f64::INFINITY), None);
+        assert_eq!(clamp_utilization_pct(f64::NEG_INFINITY), None);
+        assert_eq!(clamp_utilization_pct(1e300), None);
+        assert_eq!(clamp_utilization_pct(-5.0), Some(0.0));
+        assert_eq!(clamp_utilization_pct(150.0), Some(100.0));
+        assert_eq!(clamp_utilization_pct(42.5), Some(42.5));
     }
 
     #[test]

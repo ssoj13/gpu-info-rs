@@ -80,6 +80,14 @@ pub enum GpuImageError {
         /// Actual slice length received.
         got: usize,
     },
+    /// Computing byte or element counts for `width x height` overflowed integer bounds.
+    #[error("image {width}x{height} byte/element count overflows integer bounds")]
+    SizeOverflow {
+        /// Requested width.
+        width: u32,
+        /// Requested height.
+        height: u32,
+    },
     /// A buffer map failed ([`crate::map_read`]: a wgpu map error or a callback dropped uncalled).
     #[error("buffer map failed: {0}")]
     Map(String),
@@ -165,13 +173,16 @@ impl GpuImage {
     pub fn write_rgba_f32(&self, rgba: &[f32]) -> Result<(), GpuImageError> {
         let gpu = shared_device().ok_or(GpuImageError::NoDevice)?;
         let (width, height) = (self.width, self.height);
-        let expected = width as usize * height as usize * 4;
+        let expected = expected_rgba_floats(width, height)?;
         if rgba.len() != expected {
             return Err(GpuImageError::PixelCount {
                 expected,
                 got: rgba.len(),
             });
         }
+        let bytes_per_row = width
+            .checked_mul(BYTES_PER_PIXEL)
+            .ok_or(GpuImageError::SizeOverflow { width, height })?;
         // Host f32 -> f16 pack. `write_texture` has no 256-byte row-alignment requirement (unlike
         // buffer copies), so a tightly-packed `width * BYTES_PER_PIXEL` stride is correct here.
         let halfs: Vec<f16> = rgba.iter().map(|&v| f16::from_f32(v)).collect();
@@ -186,7 +197,7 @@ impl GpuImage {
             bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * BYTES_PER_PIXEL),
+                bytes_per_row: Some(bytes_per_row),
                 rows_per_image: Some(height),
             },
             wgpu::Extent3d {
@@ -210,12 +221,16 @@ impl GpuImage {
         let (width, height) = (self.width, self.height);
 
         // copy_texture_to_buffer requires each row aligned to 256 bytes; pad the staging stride.
-        let unpadded = width * BYTES_PER_PIXEL;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded = unpadded.div_ceil(align) * align;
+        let (unpadded, padded, buffer_size) = readback_layout(width, height)?;
+        usize::try_from(buffer_size).map_err(|_| GpuImageError::SizeOverflow { width, height })?;
+        let total_floats = expected_rgba_floats(width, height)?;
+        let row_floats = usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or(GpuImageError::SizeOverflow { width, height })?;
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("GpuImage readback"),
-            size: u64::from(padded) * u64::from(height),
+            size: buffer_size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -259,8 +274,7 @@ impl GpuImage {
 
         // Un-pad rows and unpack f16 -> f32. Each row start is a multiple of 256 (2-byte aligned),
         // so the u8 -> f16 cast is sound.
-        let row_floats = width as usize * 4;
-        let mut out = vec![0f32; row_floats * height as usize];
+        let mut out = vec![0f32; total_floats];
         for y in 0..height as usize {
             let row_start = y * padded as usize;
             let row_bytes = &data[row_start..row_start + unpadded as usize];
@@ -305,6 +319,29 @@ impl GpuImage {
     pub fn format(&self) -> wgpu::TextureFormat {
         FORMAT
     }
+}
+
+/// Computes `width * height * 4` RGBA f32 float count with overflow checking.
+fn expected_rgba_floats(width: u32, height: u32) -> Result<usize, GpuImageError> {
+    usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(GpuImageError::SizeOverflow { width, height })
+}
+
+/// Computes `(unpadded_row_bytes, padded_row_bytes, buffer_size)` for readback with overflow checking.
+fn readback_layout(width: u32, height: u32) -> Result<(u32, u32, u64), GpuImageError> {
+    let unpadded = width
+        .checked_mul(BYTES_PER_PIXEL)
+        .ok_or(GpuImageError::SizeOverflow { width, height })?;
+    let padded = unpadded
+        .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        .ok_or(GpuImageError::SizeOverflow { width, height })?;
+    let buffer_size = u64::from(padded)
+        .checked_mul(u64::from(height))
+        .ok_or(GpuImageError::SizeOverflow { width, height })?;
+    Ok((unpadded, padded, buffer_size))
 }
 
 /// Reject zero and over-limit dimensions before touching the GPU.
@@ -417,6 +454,30 @@ mod tests {
 
     /// `new` succeeds on the shared device, and repeated `new` calls reuse the SAME `&'static`
     /// shared context — no second negotiation.
+    #[test]
+    fn overflow_checks_reject_huge_dimensions_without_wrapping() {
+        // u32 * u32 * 4 overflows usize when both axes are u32::MAX (even on 64-bit).
+        assert!(matches!(
+            expected_rgba_floats(u32::MAX, u32::MAX),
+            Err(GpuImageError::SizeOverflow {
+                width: u32::MAX,
+                height: u32::MAX
+            })
+        ));
+        // width * BYTES_PER_PIXEL overflows u32.
+        assert!(matches!(
+            readback_layout((u32::MAX / BYTES_PER_PIXEL) + 1, 1),
+            Err(GpuImageError::SizeOverflow { .. })
+        ));
+        // unpadded = u32::MAX / 8 * 8 = 4_294_967_288 -> aligning up to 256 overflows u32.
+        assert!(matches!(
+            readback_layout(u32::MAX / BYTES_PER_PIXEL, 1),
+            Err(GpuImageError::SizeOverflow { .. })
+        ));
+        // Normal non-aligned case succeeds.
+        assert_eq!(readback_layout(17, 13).unwrap(), (136, 256, 256 * 13));
+    }
+
     #[test]
     #[ignore = "requires GPU"]
     fn new_reuses_shared_device() {

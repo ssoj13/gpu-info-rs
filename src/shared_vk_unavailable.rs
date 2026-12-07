@@ -13,7 +13,6 @@
 pub struct VulkanShared {
     /// Always `None` on targets without wgpu's native Vulkan HAL backend.
     pub decode_queue: Option<(u32, u32)>,
-    _unavailable: (),
 }
 
 impl VulkanShared {
