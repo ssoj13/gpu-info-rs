@@ -173,7 +173,7 @@ pub fn query() -> Option<GpuStats> {
 pub fn query_all() -> Vec<GpuStats> {
     #[cfg(target_os = "macos")]
     {
-        apple::query().into_iter().collect()
+        apple::query_all()
     }
     #[cfg(target_os = "linux")]
     {

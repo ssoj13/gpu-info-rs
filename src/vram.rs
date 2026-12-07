@@ -17,9 +17,9 @@
 //! - **Windows** — DXGI `IDXGIAdapter3::QueryVideoMemoryInfo`, the adapter matched by LUID
 //!   (backend-agnostic — works when wgpu uses Vulkan too). VERIFIED.
 //! - **Linux** — Vulkan `VK_EXT_memory_budget` via `Adapter::as_hal`.
-//! - **macOS** — Metal `MTLDevice` via `Device::as_hal` (wgpu-hal 29 exposes
-//!   `raw_device()` on the HAL **Device**, not the Adapter). Apple Silicon reports
-//!   a unified-memory working set, not discrete VRAM.
+//! - **Apple (macOS / iOS)** — Metal `MTLDevice` via `Device::as_hal` (`VramQuerier` /
+//!   `vram_budget_from_context`) and `MTLCopyAllDevices()` / `MTLCreateSystemDefaultDevice()`
+//!   (`vram_budget_bytes`). Apple Silicon / iOS report their unified-memory working set.
 //! - **Other** — `new` returns `None`; callers show tracked-only memory.
 
 /// Inputs for live VRAM queries. Windows/Linux use `adapter`; macOS Metal requires
@@ -201,24 +201,45 @@ mod imp {
 }
 
 // ===========================================================================
-// macOS — Metal via wgpu Device (wgpu-hal 29)
+// Apple (macOS + iOS) — Metal via wgpu Device (`as_hal`) and `MTLCopyAllDevices`
 // ===========================================================================
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod imp {
     use super::{GpuVramContext, VramInfo};
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2_metal::MTLDevice;
 
-    pub struct VramQuerier {
-        device: Retained<ProtocolObject<dyn MTLDevice>>,
-    }
-
     fn mtl_from_wgpu_device(
         device: &wgpu::Device,
     ) -> Option<Retained<ProtocolObject<dyn MTLDevice>>> {
+        // SAFETY: Read-only HAL access to the `MTLDevice` already owned by `wgpu::Device`.
         let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
         Some(hal.raw_device().clone())
+    }
+
+    pub(crate) fn with_metal_adapter_device<T>(
+        adapter: &wgpu::Adapter,
+        f: impl FnOnce(&ProtocolObject<dyn MTLDevice>) -> T,
+    ) -> Option<T> {
+        let info = adapter.get_info();
+        if info.backend != wgpu::Backend::Metal {
+            return None;
+        }
+        let devices = objc2_metal::MTLCopyAllDevices();
+        let matched = devices
+            .iter()
+            .find(|dev| dev.name().to_string() == info.name)
+            .or_else(|| {
+                (devices.len() == 1)
+                    .then(|| devices.iter().next())
+                    .flatten()
+            })?;
+        Some(f(&matched))
+    }
+
+    pub struct VramQuerier {
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
     }
 
     impl VramQuerier {
@@ -237,8 +258,19 @@ mod imp {
 
     pub(super) fn vram_budget_from_context(ctx: GpuVramContext<'_>) -> Option<u64> {
         let mtl = mtl_from_wgpu_device(ctx.device)?;
-        Some(mtl.recommendedMaxWorkingSetSize())
+        let budget = mtl.recommendedMaxWorkingSetSize();
+        (budget > 0).then_some(budget)
     }
+
+    pub(super) fn vram_budget_adapter(adapter: &wgpu::Adapter) -> Option<u64> {
+        with_metal_adapter_device(adapter, |dev| dev.recommendedMaxWorkingSetSize())
+            .filter(|&budget| budget > 0)
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn metal_adapter_is_unified_memory(adapter: &wgpu::Adapter) -> Option<bool> {
+    imp::with_metal_adapter_device(adapter, objc2_metal::MTLDevice::hasUnifiedMemory)
 }
 
 // ===========================================================================
@@ -249,7 +281,7 @@ mod imp {
     target_os = "linux",
     target_os = "android",
     target_os = "freebsd",
-    target_os = "macos"
+    target_vendor = "apple"
 )))]
 mod imp {
     use super::{GpuVramContext, VramInfo};
@@ -298,9 +330,8 @@ pub fn vram_budget_from_context(ctx: GpuVramContext<'_>) -> Option<u64> {
     imp::vram_budget_from_context(ctx)
 }
 
-/// Adapter-only static budget. Works on Windows (DXGI) and Linux (Vulkan heap sum).
-/// On macOS Metal returns `None` — call [`vram_budget_from_context`] after device
-/// creation.
+/// Adapter-only static budget. Works on Windows (DXGI), Linux/Android (Vulkan heap sum),
+/// and Apple Metal (`MTLDevice::recommendedMaxWorkingSetSize` via `MTLCopyAllDevices`).
 #[must_use]
 pub fn vram_budget_bytes(adapter: &wgpu::Adapter) -> Option<u64> {
     #[cfg(windows)]
@@ -317,13 +348,9 @@ pub fn vram_budget_bytes(adapter: &wgpu::Adapter) -> Option<u64> {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
-        let _ = adapter;
-        log::debug!(
-            "vram_budget_bytes: macOS Metal requires a wgpu Device; use vram_budget_from_context"
-        );
-        None
+        imp::vram_budget_adapter(adapter)
     }
 
     #[cfg(not(any(
@@ -331,7 +358,7 @@ pub fn vram_budget_bytes(adapter: &wgpu::Adapter) -> Option<u64> {
         target_os = "linux",
         target_os = "android",
         target_os = "freebsd",
-        target_os = "macos"
+        target_vendor = "apple"
     )))]
     {
         let _ = adapter;

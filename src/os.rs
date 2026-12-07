@@ -1,8 +1,9 @@
-//! Query GPU video memory (VRAM) on Windows, Linux, and macOS.
+//! Query GPU video memory (VRAM) on Windows, Linux, macOS, and iOS.
 //!
-//! **Zero `unsafe` in this module** — the platform shells are safe OS interfaces
-//! (`nvidia-smi`, sysfs, `system_profiler`), and the two calls that are not shells
-//! (`win_mem`, [`crate::stats`]) confine their `unsafe` to their own files.
+//! **Zero `unsafe` in this module** — every OS platform uses zero-spawn kernel/driver APIs
+//! (`DXGI` + `PDH` on Windows, `NVML` + `DRM sysfs` on Linux, `IOKit` + `sysctlbyname` +
+//! `host_statistics64` on Apple), with any FFI isolated in dedicated modules (`win_mem`,
+//! `apple_mem`, `stats`).
 //!
 //! # Platform methods
 //!
@@ -11,8 +12,8 @@
 //! | Windows (any vendor) | DXGI `EnumAdapters1` | PDH `GPU Adapter Memory`, no spawn |
 //! | Linux (NVIDIA) | `nvidia-smi` | `nvidia-smi` |
 //! | Linux (AMD) | sysfs `mem_info_vram_total` | sysfs (`total − used`) |
-//! | macOS (discrete) | `system_profiler` | 0 (unavailable) |
-//! | macOS (Apple Silicon) | `sysctl hw.memsize` (unified) | `vm_stat` pages free+inactive |
+//! | macOS (discrete) | IOKit `IOAccelerator` / `IOPCIDevice` | `0` or used delta |
+//! | macOS / iOS (Apple GPU) | `sysctlbyname("hw.memsize")` (unified) | Mach `host_statistics64` free+inactive+speculative |
 //!
 //! # Example
 //!
@@ -27,11 +28,6 @@
 //! ```
 
 #![forbid(unsafe_code)]
-
-/// Only macOS still shells out (`system_profiler` / `sysctl` / `vm_stat`);
-/// Windows answers through DXGI + PDH and Linux answers through NVML (`libnvidia-ml.so.1`) + DRM sysfs.
-#[cfg(target_os = "macos")]
-use std::process::Command;
 
 // ── Public API ───────────────────────────────────────────────────────────
 
@@ -170,14 +166,9 @@ fn parse_meminfo_kb(s: &str) -> u64 {
     s.trim().trim_end_matches("kB").trim().parse().unwrap_or(0)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn sys_mem_platform() -> Option<SysMemInfo> {
-    let total = macos_sysctl_memsize()?;
-    let free = macos_vm_stat_free().unwrap_or(0);
-    Some(SysMemInfo {
-        total_bytes: total,
-        available_bytes: free,
-    })
+    crate::apple_mem::sys_mem()
 }
 
 /// A browser page (wasm32 / wasm64, no OS): `navigator.deviceMemory` bounded by the address space.
@@ -189,7 +180,7 @@ fn sys_mem_platform() -> Option<SysMemInfo> {
 #[cfg(not(any(
     target_os = "windows",
     target_os = "linux",
-    target_os = "macos",
+    target_vendor = "apple",
     all(target_family = "wasm", target_os = "unknown")
 )))]
 fn sys_mem_platform() -> Option<SysMemInfo> {
@@ -208,12 +199,12 @@ fn platform_query() -> Option<GpuMemInfo> {
     linux_query()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn platform_query() -> Option<GpuMemInfo> {
-    macos_query()
+    crate::apple_mem::gpu_query()
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_vendor = "apple")))]
 fn platform_query() -> Option<GpuMemInfo> {
     None
 }
@@ -271,171 +262,6 @@ fn linux_query() -> Option<GpuMemInfo> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// macOS — system_profiler + sysctl + vm_stat
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// macOS strategy:
-///
-/// 1. Try `system_profiler SPDisplaysDataType` — if it reports a "VRAM"
-///    line we're on an Intel Mac with a discrete GPU.  Free VRAM is
-///    unavailable in that case.
-/// 2. Otherwise assume Apple Silicon (unified memory): total = system RAM
-///    via `sysctl hw.memsize`, free = (free + inactive pages) via `vm_stat`,
-///    chipset name from `system_profiler`.
-#[cfg(target_os = "macos")]
-fn macos_query() -> Option<GpuMemInfo> {
-    // Parse system_profiler for chipset name and optional VRAM line.
-    let (sp_name, sp_vram) = macos_system_profiler().unwrap_or_default();
-
-    if sp_vram > 0 {
-        // Intel Mac with discrete GPU — VRAM is dedicated, free unknown.
-        return Some(GpuMemInfo {
-            name: sp_name,
-            dedicated_vram: sp_vram,
-            free_vram: 0,
-            shared_memory: 0,
-            unified: false,
-        });
-    }
-
-    // Apple Silicon (or Intel iGPU) — unified memory.
-    let total = macos_sysctl_memsize().unwrap_or(0);
-    let free = macos_vm_stat_free().unwrap_or(0);
-    let name = if sp_name.is_empty() {
-        "Apple GPU".to_string()
-    } else {
-        sp_name
-    };
-
-    if total > 0 {
-        Some(GpuMemInfo {
-            name,
-            dedicated_vram: total,
-            free_vram: free,
-            shared_memory: 0,
-            unified: true,
-        })
-    } else {
-        None
-    }
-}
-
-/// Parses `system_profiler SPDisplaysDataType` → (chipset_name, vram_bytes).
-///
-/// `vram_bytes` is 0 when there is no "VRAM" line (Apple Silicon).
-#[cfg(target_os = "macos")]
-fn macos_system_profiler() -> Option<(String, u64)> {
-    let output = Command::new("system_profiler")
-        .args(["SPDisplaysDataType"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    let mut name = String::new();
-    let mut vram: u64 = 0;
-
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-
-        // "Chipset Model: Apple M2 Max" or "Chipset Model: AMD Radeon Pro 5500M"
-        if let Some(rest) = trimmed.strip_prefix("Chipset Model:") {
-            name = rest.trim().to_string();
-        }
-
-        // "VRAM (Total):  8 GB"  or  "VRAM (Dynamic, Max): 48 GB"
-        if trimmed.starts_with("VRAM")
-            && let Some(colon_rest) = trimmed.split_once(':')
-        {
-            vram = parse_size_string(colon_rest.1.trim()).unwrap_or(0);
-        }
-    }
-
-    Some((name, vram))
-}
-
-/// Returns total physical memory via `sysctl -n hw.memsize`.
-#[cfg(target_os = "macos")]
-fn macos_sysctl_memsize() -> Option<u64> {
-    let output = Command::new("sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
-}
-
-/// Estimates free memory from `vm_stat` output.
-///
-/// "Free" here is `(Pages free + Pages inactive) × page_size`.
-/// This is a reasonable approximation of memory available for GPU
-/// allocation on unified-memory Macs — inactive pages can be reclaimed
-/// by the system on demand.
-///
-/// ```text
-/// Mach Virtual Memory Statistics: (page size of 16384 bytes)
-/// Pages free:                               123456.
-/// Pages active:                             234567.
-/// Pages inactive:                            34567.
-/// …
-/// ```
-#[cfg(target_os = "macos")]
-fn macos_vm_stat_free() -> Option<u64> {
-    let output = Command::new("vm_stat").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut lines = stdout.lines();
-
-    // First line: "Mach Virtual Memory Statistics: (page size of NNNNN bytes)"
-    let first = lines.next()?;
-    let page_size: u64 = first
-        .rsplit("page size of ")
-        .next()?
-        .trim_end_matches(|c: char| !c.is_ascii_digit())
-        .parse()
-        .ok()?;
-
-    let mut free_pages: u64 = 0;
-    let mut inactive_pages: u64 = 0;
-    let mut speculative_pages: u64 = 0;
-
-    for line in lines {
-        let trimmed = line.trim().trim_end_matches('.');
-        if let Some(rest) = trimmed.strip_prefix("Pages free:") {
-            free_pages = rest.trim().parse().unwrap_or(0);
-        } else if let Some(rest) = trimmed.strip_prefix("Pages inactive:") {
-            inactive_pages = rest.trim().parse().unwrap_or(0);
-        } else if let Some(rest) = trimmed.strip_prefix("Pages speculative:") {
-            speculative_pages = rest.trim().parse().unwrap_or(0);
-        }
-    }
-
-    Some((free_pages + inactive_pages + speculative_pages) * page_size)
-}
-
-/// Parses `"16 GB"` / `"4096 MB"` → bytes.
-#[cfg(target_os = "macos")]
-fn parse_size_string(s: &str) -> Option<u64> {
-    let mut parts = s.split_whitespace();
-    let value: u64 = parts.next()?.parse().ok()?;
-    let unit = parts.next().unwrap_or("B").to_uppercase();
-    let multiplier = match unit.as_str() {
-        "TB" => 1024 * 1024 * 1024 * 1024,
-        "GB" => 1024 * 1024 * 1024,
-        "MB" => 1024 * 1024,
-        "KB" => 1024,
-        _ => 1,
-    };
-    Some(value * multiplier)
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // Tests
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -482,12 +308,5 @@ mod tests {
         assert_eq!(total, 12288);
         assert_eq!(free, 10783);
         assert_eq!(name, "NVIDIA GeForce RTX 3080 Ti");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn parse_size() {
-        assert_eq!(parse_size_string("8 GB"), Some(8 * 1024 * 1024 * 1024));
-        assert_eq!(parse_size_string("4096 MB"), Some(4096 * 1024 * 1024));
     }
 }

@@ -40,17 +40,28 @@ const K_CF_NUMBER_SINT64_TYPE: CFIndex = 4;
 const K_CF_NUMBER_FLOAT64_TYPE: CFIndex = 6;
 /// `kIOMainPortDefault` is documented as 0, which keeps `IOMainPort` out of the picture.
 const K_IO_MAIN_PORT_DEFAULT: IoObject = 0;
+const K_IO_REGISTRY_ITERATE_RECURSIVELY: u32 = 0x0000_0001;
+const K_IO_REGISTRY_ITERATE_PARENTS: u32 = 0x0000_0002;
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOServiceMatching(name: *const c_char) -> CFMutableDictionaryRef;
     /// Consumes one reference to `matching`, so the caller must not release it.
-    fn IOServiceGetMatchingService(
+    fn IOServiceGetMatchingServices(
         main_port: IoObject,
         matching: CFMutableDictionaryRef,
-    ) -> IoObject;
+        existing: *mut IoObject,
+    ) -> i32;
+    fn IOIteratorNext(iterator: IoObject) -> IoObject;
     fn IORegistryEntryCreateCFProperty(
         entry: IoObject,
+        key: CFStringRef,
+        allocator: CFTypeRef,
+        options: u32,
+    ) -> CFTypeRef;
+    fn IORegistryEntrySearchCFProperty(
+        entry: IoObject,
+        plane: *const c_char,
         key: CFStringRef,
         allocator: CFTypeRef,
         options: u32,
@@ -148,23 +159,42 @@ impl Drop for CfKey {
     }
 }
 
-/// A matched IOService handle.
-struct IoService(IoObject);
+/// An owned IOService or io_iterator_t handle released via `IOObjectRelease`.
+struct IoObjectHandle(IoObject);
 
-impl IoService {
-    /// Matches the first service of `class`, e.g. `IOAccelerator`.
-    fn matching(class: &str) -> Option<Self> {
-        let name = CString::new(class).ok()?;
-        // SAFETY: `name` outlives the call. `IOServiceGetMatchingService` consumes the
-        // matching dictionary's reference, so it must not be released here.
-        let service = unsafe {
+impl IoObjectHandle {
+    /// Matches every registered service of `class`, e.g. `IOAccelerator`.
+    fn matching_all(class: &str) -> Vec<Self> {
+        let Ok(name) = CString::new(class) else {
+            return Vec::new();
+        };
+        let mut iter: IoObject = 0;
+        // SAFETY: `name` outlives the call; `IOServiceGetMatchingServices` consumes `matching`.
+        let kr = unsafe {
             let matching = IOServiceMatching(name.as_ptr());
             if matching.is_null() {
-                return None;
+                return Vec::new();
             }
-            IOServiceGetMatchingService(K_IO_MAIN_PORT_DEFAULT, matching)
+            IOServiceGetMatchingServices(K_IO_MAIN_PORT_DEFAULT, matching, &raw mut iter)
         };
-        (service != 0).then_some(Self(service))
+        if kr != 0 || iter == 0 {
+            if iter != 0 {
+                // SAFETY: valid handle returned by IOKit.
+                unsafe { IOObjectRelease(iter) };
+            }
+            return Vec::new();
+        }
+        let iter_guard = Self(iter);
+        let mut services = Vec::new();
+        loop {
+            // SAFETY: `iter_guard.0` is a live `io_iterator_t`.
+            let next = unsafe { IOIteratorNext(iter_guard.0) };
+            if next == 0 {
+                break;
+            }
+            services.push(Self(next));
+        }
+        services
     }
 
     /// One property of this registry entry, or `None` when absent.
@@ -176,11 +206,27 @@ impl IoService {
             CfOwned::from_create(raw)
         }
     }
+
+    /// Searches this registry entry and its `IOService` parents recursively for `key`.
+    fn search_parent_property(&self, key: &str) -> Option<CfOwned> {
+        let key = CfKey::new(key)?;
+        // SAFETY: live service, valid `"IOService"` C-string, and create-rule CF result.
+        unsafe {
+            let raw = IORegistryEntrySearchCFProperty(
+                self.0,
+                c"IOService".as_ptr(),
+                key.as_ptr(),
+                ptr::null(),
+                K_IO_REGISTRY_ITERATE_RECURSIVELY | K_IO_REGISTRY_ITERATE_PARENTS,
+            );
+            CfOwned::from_create(raw)
+        }
+    }
 }
 
-impl Drop for IoService {
+impl Drop for IoObjectHandle {
     fn drop(&mut self) {
-        // SAFETY: `IOServiceGetMatchingService` hands over a reference we release once.
+        // SAFETY: we own one reference to this IOKit object and release it once.
         unsafe { IOObjectRelease(self.0) };
     }
 }
@@ -215,6 +261,41 @@ fn dict_number(dict: &CfOwned, key: &str) -> Option<f64> {
             (&raw mut as_f64).cast::<c_void>(),
         ) {
             return Some(as_f64);
+        }
+        None
+    }
+}
+
+/// Decodes an integer byte size stored in a `CFNumber` or little-endian 4/8-byte `CFData`.
+fn decode_u64(value: &CfOwned) -> Option<u64> {
+    // SAFETY: `value` is a live CF object owned by `CfOwned`.
+    unsafe {
+        let id = value.type_id();
+        if id == CFNumberGetTypeID() {
+            let mut as_i64: i64 = 0;
+            if CFNumberGetValue(
+                value.as_raw(),
+                K_CF_NUMBER_SINT64_TYPE,
+                (&raw mut as_i64).cast::<c_void>(),
+            ) && as_i64 >= 0
+            {
+                return Some(as_i64 as u64);
+            }
+            return None;
+        }
+        if id == CFDataGetTypeID() {
+            let len = CFDataGetLength(value.as_raw());
+            let ptr = CFDataGetBytePtr(value.as_raw());
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, len.max(0) as usize);
+            if bytes.len() >= 8 {
+                return Some(u64::from_le_bytes(bytes[..8].try_into().ok()?));
+            }
+            if bytes.len() >= 4 {
+                return Some(u64::from(u32::from_le_bytes(bytes[..4].try_into().ok()?)));
+            }
         }
         None
     }
@@ -281,52 +362,80 @@ fn sys_memsize() -> Option<u64> {
 /// generations only answer the concrete `AGXAccelerator` class.
 const ACCELERATOR_CLASSES: [&str; 2] = ["IOAccelerator", "AGXAccelerator"];
 
-pub(super) fn query() -> Option<GpuStats> {
-    for class in ACCELERATOR_CLASSES {
-        let Some(service) = IoService::matching(class) else {
-            continue;
-        };
-        let Some(stats) = service.property("PerformanceStatistics") else {
-            continue;
-        };
-        // A non-dictionary here means the driver shape changed; reading it as one anyway
-        // would be undefined behaviour.
-        // SAFETY: `stats` is a live CF object.
-        if stats.type_id() != unsafe { CFDictionaryGetTypeID() } {
-            continue;
-        }
-
-        let util =
-            dict_number(&stats, "Device Utilization %").map(|v| (v as f32).clamp(0.0, 100.0));
-        let used = dict_number(&stats, "In use system memory")
-            // Negative or NaN would be a decode error, not a reading.
-            .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v as u64));
-        if util.is_none() && used.is_none() {
-            continue;
-        }
-
-        let name = service.property("model").as_ref().and_then(decode_text);
-        let driver_class = service
-            .property("IOClass")
-            .as_ref()
-            .and_then(decode_text)
-            .unwrap_or_default();
-        // Apple's own driver family (`AGXAccelerator…`) is always unified memory. A discrete
-        // AMD GPU in an Intel Mac answers the same match with a different dictionary, and
-        // calling that "unified" would misreport its VRAM as system RAM.
-        let unified = driver_class.starts_with("AGX") || cfg!(target_arch = "aarch64");
-
-        return Some(GpuStats {
-            name,
-            util_pct: util,
-            mem_used_bytes: used,
-            mem_total_bytes: if unified { sys_memsize() } else { None },
-            unified,
-            // IOKit PerformanceStatistics has no thermal, clock, power or fan counters.
-            ..Default::default()
-        });
+fn decode_service(service: &IoObjectHandle) -> Option<GpuStats> {
+    let stats = service.property("PerformanceStatistics")?;
+    // A non-dictionary here means the driver shape changed; reading it as one anyway
+    // would be undefined behaviour.
+    // SAFETY: `stats` is a live CF object.
+    if stats.type_id() != unsafe { CFDictionaryGetTypeID() } {
+        return None;
     }
-    None
+
+    let util = dict_number(&stats, "Device Utilization %").map(|v| (v as f32).clamp(0.0, 100.0));
+    let used = ["In use system memory", "vramUsedBytes", "usedVRAMBytes"]
+        .into_iter()
+        .find_map(|key| dict_number(&stats, key))
+        // Negative or NaN would be a decode error, not a reading.
+        .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v as u64));
+
+    let driver_class = service
+        .property("IOClass")
+        .as_ref()
+        .and_then(decode_text)
+        .unwrap_or_default();
+    // Apple's own driver family (`AGXAccelerator…`) is always unified memory. A discrete
+    // AMD GPU in an Intel Mac answers the same match with a different dictionary, and
+    // calling that "unified" would misreport its VRAM as system RAM.
+    let unified = driver_class.starts_with("AGX") || cfg!(target_arch = "aarch64");
+    let mem_total_bytes = if unified {
+        sys_memsize()
+    } else {
+        service
+            .search_parent_property("VRAM,totalsize")
+            .as_ref()
+            .and_then(decode_u64)
+            .or_else(|| {
+                service
+                    .search_parent_property("VRAM,totalMB")
+                    .as_ref()
+                    .and_then(decode_u64)
+                    .map(|mb| mb.saturating_mul(1024 * 1024))
+            })
+    };
+
+    if util.is_none() && used.is_none() && mem_total_bytes.is_none() {
+        return None;
+    }
+
+    let name = service
+        .property("model")
+        .or_else(|| service.search_parent_property("model"))
+        .as_ref()
+        .and_then(decode_text);
+
+    Some(GpuStats {
+        name,
+        util_pct: util,
+        mem_used_bytes: used,
+        mem_total_bytes,
+        unified,
+        // IOKit PerformanceStatistics has no thermal, clock, power or fan counters.
+        ..Default::default()
+    })
+}
+
+pub(super) fn query_all() -> Vec<GpuStats> {
+    for class in ACCELERATOR_CLASSES {
+        let services = IoObjectHandle::matching_all(class);
+        if services.is_empty() {
+            continue;
+        }
+        let decoded: Vec<GpuStats> = services.iter().filter_map(decode_service).collect();
+        if !decoded.is_empty() {
+            return decoded;
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -341,7 +450,12 @@ mod tests {
 
     #[test]
     fn accelerator_answers_on_a_mac() {
-        let stats = query().expect("every Mac has an IOAccelerator node");
+        let list = query_all();
+        assert!(
+            !list.is_empty(),
+            "every Mac must enumerate at least one IOAccelerator node"
+        );
+        let stats = list.into_iter().next().expect("IOAccelerator entry");
         eprintln!("apple gpu stats = {stats:?}");
         assert!(
             !stats.is_empty(),
@@ -351,7 +465,8 @@ mod tests {
 
     #[test]
     fn missing_key_is_none_not_zero() {
-        let service = IoService::matching("IOAccelerator").expect("IOAccelerator");
+        let services = IoObjectHandle::matching_all("IOAccelerator");
+        let service = services.first().expect("IOAccelerator");
         let stats = service
             .property("PerformanceStatistics")
             .expect("PerformanceStatistics");

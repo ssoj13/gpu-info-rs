@@ -121,6 +121,10 @@ pub use pool::{Gate, OwnedPermit, Permit, Pooled, ResourcePool};
 pub use resources::{
     Batch, Buffer, BufferSpec, Prepared, ResourceError, Resources, Spec, Texture, TextureSpec,
 };
+/// Apple (macOS + iOS) system RAM and GPU memory via Darwin syscalls (`sysctlbyname` +
+/// Mach `host_statistics64` + IOKit `IOAccelerator` on macOS) — zero process spawns.
+#[cfg(target_vendor = "apple")]
+mod apple_mem;
 /// Browser RAM (wasm32 / wasm64 page): `navigator.deviceMemory` bounded by the address space.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod web_mem;
@@ -131,11 +135,10 @@ mod win_mem;
 /// The displays' ICC profiles from the OS (OCIO's `SystemMonitors` source), wgpu-free.
 pub mod displays;
 
-/// OS-level VRAM + system RAM query without a GPU context, no wgpu: `nvidia-smi` / `reg query` /
-/// sysfs / `system_profiler`. `os` itself stays `#![forbid(unsafe_code)]`; the ONE exception is
-/// Windows RAM, which uses the `GlobalMemoryStatusEx` SYSCALL (isolated in `win_mem`) instead of a
-/// `wmic` process spawn — that spawn hitched a consumer's UI thread on every poll.
-/// Complements the wgpu capability report and the DXGI `vram` adapter budget (`VramQuerier`, feature `wgpu`).
+/// OS-level VRAM + system RAM query without a GPU context, no wgpu: DXGI/PDH + `GlobalMemoryStatusEx`
+/// on Windows, NVML/DRM sysfs on Linux, IOKit + `sysctlbyname` + Mach `host_statistics64` on Apple.
+/// `os` itself stays `#![forbid(unsafe_code)]`; FFI calls live in `win_mem`, `apple_mem`, and `stats`.
+/// Complements the wgpu capability report and the DXGI/Vulkan/Metal `vram` adapter budget (`VramQuerier`, feature `wgpu`).
 pub mod os;
 
 /// THE RAM / VRAM budget formulas over [`os`] (one [`budget::Policy`] for RAM, the VRAM share and
@@ -146,8 +149,7 @@ pub use budget::{
 };
 
 /// Live GPU counters (utilisation, memory in use) cheap enough to poll from a UI frame loop:
-/// IOKit on macOS, DRM sysfs on Linux, wgpu-free and **spawn-free**. Use this for monitors and
-/// [`os`] for one-shot capability probes — `os` shells out and costs ~1 s per call on macOS.
+/// IOKit on macOS, DRM sysfs on Linux, DXGI/PDH on Windows — wgpu-free and **spawn-free**.
 pub mod stats;
 
 /// Device caps and the single "does this fit one dispatch" question, shared by every tiling
@@ -399,8 +401,56 @@ pub fn device_vulkan_interop_queue(device: &wgpu::Device) -> Option<(u32, u32)> 
     }
 }
 
-/// Queries `MTLDevice::hasUnifiedMemory` on macOS Metal devices (`None` for non-Metal devices).
-#[cfg(all(feature = "wgpu", target_os = "macos"))]
+/// Picks a preferred presentation format from `formats` (`Bgra8Unorm`, `Rgba8Unorm`,
+/// `Bgra8UnormSrgb`, `Rgba8UnormSrgb`, falling back to `formats.first()`).
+#[must_use]
+#[cfg(feature = "wgpu")]
+pub fn preferred_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    const PREFERRED: [wgpu::TextureFormat; 4] = [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ];
+    PREFERRED
+        .iter()
+        .copied()
+        .find(|f| formats.contains(f))
+        .or_else(|| formats.first().copied())
+}
+
+/// Computes safe [`wgpu::SurfaceConfiguration::usage`] flags for `format`.
+///
+/// Always includes `RENDER_ATTACHMENT` when supported (or alone if `supported` is empty).
+/// Only includes `STORAGE_BINDING` when `want_storage` is true, `supported` advertises it,
+/// and `format` permits storage texture views (`Rgba8Unorm`, `Rgba16Float`, `Rgba32Float`).
+/// In particular, Metal `CAMetalLayer` advertises `STORAGE_BINDING` at surface-capability level
+/// while `Bgra8UnormSrgb` / `Bgra8Unorm` reject storage views during `create_view`.
+#[must_use]
+#[cfg(feature = "wgpu")]
+pub fn safe_surface_usage(
+    format: wgpu::TextureFormat,
+    supported: wgpu::TextureUsages,
+    want_storage: bool,
+) -> wgpu::TextureUsages {
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    if want_storage
+        && supported.contains(wgpu::TextureUsages::STORAGE_BINDING)
+        && !format.is_srgb()
+        && matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm
+                | wgpu::TextureFormat::Rgba16Float
+                | wgpu::TextureFormat::Rgba32Float
+        )
+    {
+        usage |= wgpu::TextureUsages::STORAGE_BINDING;
+    }
+    usage
+}
+
+/// Queries `MTLDevice::hasUnifiedMemory` on Apple Metal devices (`None` for non-Metal devices).
+#[cfg(all(feature = "wgpu", target_vendor = "apple"))]
 fn metal_device_is_unified_memory(device: &wgpu::Device) -> Option<bool> {
     use objc2_metal::MTLDevice;
     // SAFETY: Read-only HAL inspection of the Metal device wgpu already owns.
@@ -455,13 +505,17 @@ pub fn adapter_is_unified_memory(adapter: &wgpu::Adapter) -> bool {
     if let Some(unified) = shared_vk::vulkan_adapter_is_unified_memory(adapter) {
         return unified;
     }
+    #[cfg(target_vendor = "apple")]
+    if let Some(unified) = vram::metal_adapter_is_unified_memory(adapter) {
+        return unified;
+    }
     adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
 }
 
 /// Whether `device` uses unified CPU/GPU memory:
 /// - On Vulkan: `INTEGRATED_GPU` with a `DEVICE_LOCAL | HOST_VISIBLE` heap (e.g. Jetson Orin).
-/// - On macOS Metal: `MTLDevice::hasUnifiedMemory` (Apple Silicon M1-M4 returns `true`, Intel
-///   Mac discrete GPUs return `false`).
+/// - On Apple Metal (macOS / iOS): `MTLDevice::hasUnifiedMemory` (Apple Silicon returns `true`,
+///   Intel Mac discrete GPUs return `false`).
 /// - On other backends without adapter metadata: `false` (prefer [`SharedGpu::is_unified_memory`]
 ///   or [`adapter_is_unified_memory`]).
 #[must_use]
@@ -471,7 +525,7 @@ pub fn device_is_unified_memory(device: &wgpu::Device) -> bool {
     if let Some(unified) = shared_vk::vulkan_device_is_unified_memory(device) {
         return unified;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if let Some(unified) = metal_device_is_unified_memory(device) {
         return unified;
     }
@@ -480,14 +534,14 @@ pub fn device_is_unified_memory(device: &wgpu::Device) -> bool {
 }
 
 /// Authoritative unified-memory check combining both `adapter` and `device`:
-/// Vulkan heap topology -> macOS `MTLDevice::hasUnifiedMemory` -> `DeviceType::IntegratedGpu`.
+/// Vulkan heap topology -> Apple `MTLDevice::hasUnifiedMemory` -> `DeviceType::IntegratedGpu`.
 #[cfg(feature = "wgpu")]
 fn context_is_unified_memory(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(unified) = shared_vk::vulkan_adapter_is_unified_memory(adapter) {
         return unified;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if let Some(unified) = metal_device_is_unified_memory(device) {
         return unified;
     }
@@ -1574,5 +1628,70 @@ mod tests {
                 budget
             );
         }
+    }
+
+    #[test]
+    fn surface_format_and_usage_reject_srgb_and_bgra_storage() {
+        let caps_formats = [
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba16Float,
+        ];
+        assert_eq!(
+            preferred_surface_format(&caps_formats),
+            Some(wgpu::TextureFormat::Bgra8Unorm)
+        );
+        assert_eq!(
+            preferred_surface_format(&[wgpu::TextureFormat::Rgba16Float]),
+            Some(wgpu::TextureFormat::Rgba16Float)
+        );
+        assert_eq!(preferred_surface_format(&[]), None);
+
+        let both = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING;
+        assert_eq!(
+            safe_surface_usage(wgpu::TextureFormat::Bgra8UnormSrgb, both, true),
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        );
+        assert_eq!(
+            safe_surface_usage(wgpu::TextureFormat::Bgra8Unorm, both, true),
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        );
+        assert_eq!(
+            safe_surface_usage(wgpu::TextureFormat::Rgba8UnormSrgb, both, true),
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        );
+        assert_eq!(
+            safe_surface_usage(wgpu::TextureFormat::Rgba8Unorm, both, true),
+            both
+        );
+        assert_eq!(
+            safe_surface_usage(wgpu::TextureFormat::Rgba16Float, both, true),
+            both
+        );
+        assert_eq!(
+            safe_surface_usage(wgpu::TextureFormat::Rgba16Float, both, false),
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_metal_adapter_budget_and_unified_match_context() {
+        let Some(shared) = shared_device() else {
+            return;
+        };
+        let adapter_budget =
+            vram_budget_bytes(&shared.adapter).expect("Apple Metal adapter budget");
+        let ctx_budget = vram_budget_from_context(GpuVramContext {
+            adapter: &shared.adapter,
+            device: &shared.device,
+        })
+        .expect("Apple Metal context budget");
+        assert!(adapter_budget > 0);
+        assert_eq!(adapter_budget, ctx_budget);
+        assert_eq!(
+            adapter_is_unified_memory(&shared.adapter),
+            device_is_unified_memory(&shared.device)
+        );
     }
 }
