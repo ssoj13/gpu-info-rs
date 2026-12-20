@@ -46,13 +46,27 @@ pub(crate) fn windows_adapter_memory() -> Option<(String, u64, u64, u64, bool)> 
 /// Enrichment, not a fallback: the base reading is complete on its own for every vendor, and
 /// this only adds what PDH has no counter for.
 #[cfg(target_os = "windows")]
-fn enrich_nth(stats: &mut GpuStats, ordinal: usize) {
-    let Some(name) = stats.name.as_deref() else {
-        return;
-    };
-    let Some(n) = nvml::query_nth(name, ordinal) else {
-        return;
-    };
+fn merge_nvml_enrichment(stats: &mut GpuStats, n: nvml::NvmlStats) {
+    // PDH reports `None` or `0` on the first sample (and on some Windows driver states where
+    // `GPU Engine` / `GPU Adapter Memory` counters are stale or unavailable). Fall back to
+    // NVML's live readings so discrete NVIDIA telemetry stays accurate with zero spawns.
+    if stats.util_pct.is_none_or(|v| v <= 0.0)
+        && let Some(u) = n.util_pct
+    {
+        stats.util_pct = Some(u);
+    }
+    if stats.mem_used_bytes.is_none_or(|v| v == 0)
+        && let Some(u) = n.mem_used_bytes
+        && u > 0
+    {
+        stats.mem_used_bytes = Some(u);
+    }
+    if stats.mem_total_bytes.is_none_or(|v| v == 0)
+        && let Some(t) = n.mem_total_bytes
+        && t > 0
+    {
+        stats.mem_total_bytes = Some(t);
+    }
     stats.temp_c = n.temp_c;
     stats.power_w = n.power_w;
     stats.power_limit_w = n.power_limit_w;
@@ -61,6 +75,17 @@ fn enrich_nth(stats: &mut GpuStats, ordinal: usize) {
     stats.clock_mem_mhz = n.clock_mem_mhz;
     stats.mem_bus_pct = n.mem_bus_pct;
     stats.driver = n.driver;
+}
+
+#[cfg(target_os = "windows")]
+fn enrich_nth(stats: &mut GpuStats, ordinal: usize) {
+    let Some(name) = stats.name.as_deref() else {
+        return;
+    };
+    let Some(n) = nvml::query_nth(name, ordinal) else {
+        return;
+    };
+    merge_nvml_enrichment(stats, n);
 }
 
 /// One live GPU reading.
@@ -230,6 +255,59 @@ mod tests {
         assert_eq!(s.mem_frac(), None, "no total => no fraction");
         s.mem_total_bytes = Some(8 << 30);
         assert_eq!(s.mem_frac(), Some(0.25));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nvml_enrichment_backfills_zero_or_missing_pdh_counters() {
+        let mut s = GpuStats {
+            name: Some("NVIDIA GeForce RTX 3080 Ti".to_owned()),
+            util_pct: Some(0.0),
+            mem_used_bytes: Some(0),
+            mem_total_bytes: Some(12 << 30),
+            ..Default::default()
+        };
+        merge_nvml_enrichment(
+            &mut s,
+            nvml::NvmlStats {
+                util_pct: Some(73.0),
+                mem_used_bytes: Some(5 << 30),
+                mem_total_bytes: Some(12 << 30),
+                temp_c: Some(61.0),
+                power_w: Some(220.0),
+                power_limit_w: Some(350.0),
+                clock_core_mhz: Some(1920),
+                clock_mem_mhz: Some(9251),
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.util_pct, Some(73.0));
+        assert_eq!(s.mem_used_bytes, Some(5 << 30));
+        assert_eq!(s.temp_c, Some(61.0));
+        assert_eq!(s.power_w, Some(220.0));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nvml_enrichment_preserves_nonzero_pdh_counters() {
+        let mut s = GpuStats {
+            name: Some("NVIDIA GeForce RTX 3080 Ti".to_owned()),
+            util_pct: Some(42.0),
+            mem_used_bytes: Some(4 << 30),
+            mem_total_bytes: Some(12 << 30),
+            ..Default::default()
+        };
+        merge_nvml_enrichment(
+            &mut s,
+            nvml::NvmlStats {
+                util_pct: Some(90.0),
+                mem_used_bytes: Some(6 << 30),
+                mem_total_bytes: Some(12 << 30),
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.util_pct, Some(42.0));
+        assert_eq!(s.mem_used_bytes, Some(4 << 30));
     }
 
     #[test]

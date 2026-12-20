@@ -178,13 +178,21 @@ impl Nvml {
     }
 
     fn load() -> Option<Self> {
-        let lib = load_library()?;
+        let Some(lib) = load_library() else {
+            log::debug!("gpu-info: nvml library not found/loaded");
+            return None;
+        };
         // SAFETY: each name is a NUL-terminated literal that NVML exports with the signature
         // its headers declare; a missing symbol yields `None` and abandons the load rather
         // than being called.
         unsafe {
-            let init: FnInit = symbol(lib, c"nvmlInit_v2")?;
-            if init() != NVML_SUCCESS {
+            let Some(init) = symbol::<FnInit>(lib, c"nvmlInit_v2") else {
+                log::debug!("gpu-info: nvmlInit_v2 missing");
+                return None;
+            };
+            let rc = init();
+            if rc != NVML_SUCCESS {
+                log::warn!("gpu-info: nvmlInit_v2 failed with status {rc}");
                 return None;
             }
             Some(Self {
