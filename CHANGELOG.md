@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-28
+
+- **Held `wgpu` at `"30"` (reverted `31` -> `30` in `Cargo.toml`)**:
+  - Keeping `wgpu = "30"` (`wgpu 30.0.2`, `naga 30.0.2`) for the upcoming `0.1.6` release because downstream consumers still require `wgpu ^30.0`: even latest `egui-wgpu 0.38.1` (`2026-12-15`) depends on `wgpu ^30.0`, `tars-rs` pins `egui-wgpu = "0.36"`, `wgpu = "30"`, and the `naga_b` fork (on `naga 30`), and `gracefold-rs`'s `vendor/cubecl` (`cubecl_b`) pins `wgpu = "^30.0.0"` / `wgpu-hal = "^30.0.0"`. Revisit `wgpu 31` in one coordinated wave once `egui-wgpu` supports `31` (note `wgpu-hal 31.0.1` keeps `ash ^0.38`).
+
 ## 2026-11-21
 
 - **`Backends::PRIMARY` default with automatic GL-only fallback in `shared_device()` & `compute_device()`** (`src/lib.rs`, `examples/unload_probe.rs`):

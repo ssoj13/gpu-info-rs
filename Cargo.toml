@@ -47,7 +47,7 @@ wgpu = ["dep:wgpu", "dep:pollster"]
 # OS-level VRAM/RAM (no GPU context) - re-exported as `wgpu_info::gpu_mem`.
 # Pinned to match the workspace wgpu in gitnexus-rs / vfx-rs (avoids a second wgpu+naga copy).
 # `serde` lets us serialize wgpu's own Limits/AdapterInfo straight into the report.
-wgpu = { version = "31", features = ["serde"], optional = true }
+wgpu = { version = "30", features = ["serde"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # wgpu adapter enumeration / device creation are async; we block on them so the
@@ -114,7 +114,7 @@ objc2-metal = { version = "0.3.2", features = ["MTLDevice"] }
 # such a target, Send/Sync cannot be violated; this wgpu feature declares them so. Same `optional`
 # dependency as above, so the `wgpu` feature still decides whether wgpu is built at all.
 [target.'cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))'.dependencies]
-wgpu = { version = "31", features = ["fragile-send-sync-non-atomic-wasm"], optional = true }
+wgpu = { version = "30", features = ["fragile-send-sync-non-atomic-wasm"], optional = true }
 
 # A browser page (wasm32 / wasm64, no OS): `os::sys_mem` reads `navigator.deviceMemory` and the
 # module's linear memory size (`src/web_mem.rs`).
