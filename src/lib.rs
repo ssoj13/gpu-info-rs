@@ -59,7 +59,9 @@ mod pin;
 #[cfg(feature = "wgpu")]
 pub mod pipeline_cache;
 #[cfg(feature = "wgpu")]
-pub use pipeline_cache::{DiskPipelineCache, create_compute_pipeline, pipeline_cache};
+pub use pipeline_cache::{
+    DiskPipelineCache, create_compute_pipeline, pipeline_cache, pipeline_cache_for,
+};
 /// The compute device's Vulkan opening (ofx-rs VK1): `VK_NV_optical_flow` and one optical-flow queue when the adapter
 /// reports them, and the device's raw handles ([`ComputeGpu::optical_flow`], `ComputeGpu::raw`).
 #[cfg(feature = "wgpu")]

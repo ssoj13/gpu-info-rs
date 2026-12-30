@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7 · 2026-12-29
+
+- Separate Vulkan pipeline cache files by adapter, executable name and caller source file. The default 8 MiB limit applies to each seed and published snapshot. Existing adapter-wide files remain available to older applications.
+- Use `pipeline_cache_for` to share a named family across modules or hosts. `create_compute_pipeline` now honors an explicit descriptor cache and leaves persistence to its owner. Save once per batch. Inspect the actual path with `DiskPipelineCache::path`.
+- [Measurements and migration notes](PIPELINE_CACHE_AUDIT.md).
+
 ## 2026-12-28
 
 - **Held `wgpu` at `"30"` (reverted `31` -> `30` in `Cargo.toml`)**:
