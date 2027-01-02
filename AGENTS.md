@@ -1,5 +1,10 @@
 # Integrating `gpu-info-rs` — guide for LLM coding agents
 
+## Windows Indirect Display (IddCx) Ghost-GPU Trap (`src/stats/windows.rs`, 2027-01-02)
+
+- **Trap**: On Windows 10/11 with an Indirect Display Driver (IddCx — e.g. `USB Mobile Monitor Virtual Display` / `ROOT\DISPLAY\0000`, Miracast, Parsec VDD, spacedesk), `IDXGIFactory1::EnumAdapters1` exposes the virtual display as a separate DXGI adapter whose `DXGI_ADAPTER_DESC1` mirrors the backing physical GPU's `Description`, `VendorId`, `DeviceId`, `SubSysId`, `Revision`, `DedicatedVideoMemory`, and `SharedSystemMemory` verbatim with `Flags == 0` (`DXGI_ADAPTER_FLAG_SOFTWARE` is NOT set) and a distinct `AdapterLuid`. Filtering only on `DXGI_ADAPTER_FLAG_SOFTWARE` therefore produces phantom duplicate GPUs (with `used=0, shared=0` because PDH has no `GPU Adapter Memory` instance for the IddCx LUID).
+- **Fix (multi-GPU safe)**: `src/stats/windows.rs::Adapter::open_all` dynamically resolves `D3DKMTOpenAdapterFromLuid` / `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERTYPE)` / `D3DKMTCloseAdapter` from `gdi32.dll` (zero spawns, fails open if unavailable) and rejects `SoftwareDevice` (bit 2), `IndirectDisplayDevice` (bit 6), display-only adapters (`!RenderSupported && !ComputeOnly`), and `DXGI_ADAPTER_FLAG_REMOTE`, then deduplicates by exact `AdapterLuid`. Genuine multi-GPU workstations with identical physical cards (including headless secondary cards) keep all cards because each has `RenderSupported = 1`, `IndirectDisplayDevice = 0`, and a unique kernel LUID.
+
 ## Apple / iOS Metal & Surface Helpers ([`plan1.md`](plan1.md))
 
 - **Surface helpers (`src/lib.rs`)**: `preferred_surface_format` prioritizes non-sRGB `Bgra8Unorm`/`Rgba8Unorm` before `*Srgb` for 2D/UI compositors (`book-ffi`), while `preferred_surface_format_with_srgb(formats, prefer_srgb)` supports sRGB-first linear renderers; `safe_surface_usage` gates `RENDER_ATTACHMENT` on `supported.is_empty() || supported.contains(RENDER_ATTACHMENT)` and gates `STORAGE_BINDING` off `CAMetalLayer` `*Srgb`/`Bgra8*` formats.

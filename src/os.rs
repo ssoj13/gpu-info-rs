@@ -285,6 +285,22 @@ mod tests {
     }
 
     #[test]
+    fn smoke_query_all() {
+        let all = query_all();
+        eprintln!("gpu_info::os::query_all() ({}) = {all:?}", all.len());
+        for gpu in &all {
+            assert!(gpu.dedicated_vram > 0, "reported GPU must have >0 VRAM");
+            assert!(gpu.free_vram <= gpu.dedicated_vram);
+        }
+        if query().is_some() {
+            assert!(
+                !all.is_empty(),
+                "query_all() must not be empty when query() succeeded"
+            );
+        }
+    }
+
+    #[test]
     fn smoke_sys_mem() {
         let info = sys_mem();
         eprintln!("gpu_info::os::sys_mem() = {info:?}");
