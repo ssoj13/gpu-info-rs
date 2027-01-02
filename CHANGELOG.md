@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8 · 2027-01-02
+
+- **Windows**: Filter IddCx indirect/virtual-display ghost adapters (`IndirectDisplayDevice`, `SoftwareDevice`, display-only `!RenderSupported && !ComputeOnly`, and `DXGI_ADAPTER_FLAG_REMOTE`, plus exact `AdapterLuid` deduplication) in `os::query_all()` and `stats::windows` via D3DKMT `KMTQAITYPE_ADAPTERTYPE` (`gdi32.dll`), eliminating duplicate GPU entries caused by virtual display drivers while preserving genuine multi-GPU setups.
+
 ## 0.1.7 · 2026-12-29
 
 - Separate Vulkan pipeline cache files by adapter, executable name and caller source file. The default 8 MiB limit applies to each seed and published snapshot. Existing adapter-wide files remain available to older applications.
